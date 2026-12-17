@@ -14,12 +14,17 @@ import { icons } from "../icons";
 import type {
   AppSettings,
   Host,
-  SidePanelType,
+  MacroInput,
+  MacroItem,
+  PanelTogglesState,
+  SidePanelKey,
   SshDataEvent,
   SshSessionStatus,
   SshStatusEvent,
 } from "../types";
+import { MacrosPanel } from "./macrosPanel";
 import { confirmDialog, escapeHtml, showToast } from "./modal";
+import { SftpPanel } from "./sftpPanel";
 
 const TOKYO_NIGHT_THEME = {
   background: "#0B1120",
@@ -66,7 +71,9 @@ interface TerminalTab {
 export interface TerminalViewCallbacks {
   onStateChange: () => void;
   onGoToHosts: () => void;
-  onRequestClosePanel: () => void;
+  onRequestClosePanel: (panel: SidePanelKey) => void;
+  onSaveMacro: (input: MacroInput) => Promise<void>;
+  onDeleteMacro: (macro: MacroItem) => Promise<void>;
 }
 
 function generateSessionId(): string {
@@ -83,7 +90,7 @@ export class TerminalView {
 
   private tabs: TerminalTab[] = [];
   private activeTabId: string | null = null;
-  private activePanel: SidePanelType = null;
+  private panelToggles: PanelTogglesState = { ai: false, files: false, macros: false };
   private visible = false;
 
   private tabStripEl!: HTMLElement;
@@ -91,7 +98,14 @@ export class TerminalView {
   private stageEl!: HTMLElement;
   private panesEl!: HTMLElement;
   private emptyEl!: HTMLElement;
-  private sidePanelEl!: HTMLElement;
+  private filesPanelEl!: HTMLElement;
+  private rightDockEl!: HTMLElement;
+  private macrosPanelEl!: HTMLElement;
+  private aiPanelEl!: HTMLElement;
+
+  private sftpPanel!: SftpPanel;
+  private macrosPanel!: MacrosPanel;
+
   private resizeObserver: ResizeObserver | null = null;
   private resizeRaf: number | null = null;
 
@@ -111,6 +125,8 @@ export class TerminalView {
         </div>
 
         <div class="terminal-workspace">
+          <aside class="side-panel side-panel--left" id="panel-sftp" hidden></aside>
+
           <div class="terminal-stage" id="terminal-stage">
             <div class="terminal-empty" id="terminal-empty">
               <div class="empty-state">
@@ -128,7 +144,10 @@ export class TerminalView {
             <div class="terminal-panes" id="terminal-panes" hidden></div>
           </div>
 
-          <aside class="side-panel" id="terminal-side-panel" hidden></aside>
+          <div class="side-dock-right" id="side-dock-right" hidden>
+            <aside class="side-panel side-panel--right" id="panel-macros" hidden></aside>
+            <aside class="side-panel side-panel--right" id="panel-ai" hidden></aside>
+          </div>
         </div>
       </div>
     `;
@@ -138,7 +157,30 @@ export class TerminalView {
     this.stageEl = this.container.querySelector<HTMLElement>("#terminal-stage")!;
     this.panesEl = this.container.querySelector<HTMLElement>("#terminal-panes")!;
     this.emptyEl = this.container.querySelector<HTMLElement>("#terminal-empty")!;
-    this.sidePanelEl = this.container.querySelector<HTMLElement>("#terminal-side-panel")!;
+    this.filesPanelEl = this.container.querySelector<HTMLElement>("#panel-sftp")!;
+    this.rightDockEl = this.container.querySelector<HTMLElement>("#side-dock-right")!;
+    this.macrosPanelEl = this.container.querySelector<HTMLElement>("#panel-macros")!;
+    this.aiPanelEl = this.container.querySelector<HTMLElement>("#panel-ai")!;
+
+    this.sftpPanel = new SftpPanel(this.filesPanelEl, {
+      onClose: () => this.callbacks.onRequestClosePanel("files"),
+      onRestoreTerminalFocus: () => this.focusActiveTerminal(),
+    });
+
+    this.macrosPanel = new MacrosPanel(this.macrosPanelEl, {
+      onSendCommand: (command, sendEnter) => {
+        this.sendMacroToActiveTerminal(command, sendEnter);
+      },
+      onSaveMacro: (input) => this.callbacks.onSaveMacro(input),
+      onDeleteMacro: (macro) => this.callbacks.onDeleteMacro(macro),
+      onClose: () => this.callbacks.onRequestClosePanel("macros"),
+    });
+
+    this.aiPanelEl.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest('[data-close-ai="true"]')) {
+        this.callbacks.onRequestClosePanel("ai");
+      }
+    });
 
     this.container.querySelector<HTMLButtonElement>("#btn-go-hosts")!.addEventListener("click", () => {
       this.callbacks.onGoToHosts();
@@ -176,13 +218,6 @@ export class TerminalView {
       }
     });
 
-    this.sidePanelEl.addEventListener("click", (event) => {
-      const closeBtn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-close-panel]");
-      if (closeBtn) {
-        this.callbacks.onRequestClosePanel();
-      }
-    });
-
     // Clicking anywhere on the terminal stage always restores focus to the active xterm.
     this.stageEl.addEventListener("pointerdown", () => {
       if (this.visible && this.activeTabId) {
@@ -209,29 +244,22 @@ export class TerminalView {
     return Boolean(active && active.status === "connected");
   }
 
-  public hasAnyConnectedSession(): boolean {
-    return this.tabs.some((t) => t.status === "connected");
-  }
-
   public setVisible(isVisible: boolean): void {
     this.visible = isVisible;
+    this.syncSidePanels();
     if (isVisible) {
       this.scheduleFit(true);
     }
   }
 
-  public setSidePanel(panel: SidePanelType): void {
-    if (panel && !this.hasActiveSshSession()) {
-      this.activePanel = null;
-    } else {
-      this.activePanel = panel;
-    }
-    this.renderSidePanel();
+  public setPanelToggles(toggles: PanelTogglesState): void {
+    this.panelToggles = { ...toggles };
+    this.syncSidePanels();
     this.scheduleFit(false);
   }
 
-  public getSidePanel(): SidePanelType {
-    return this.activePanel;
+  public setMacros(macros: MacroItem[]): void {
+    this.macrosPanel.setMacros(macros);
   }
 
   public applySettings(settings: AppSettings): void {
@@ -249,13 +277,18 @@ export class TerminalView {
     let changed = false;
     for (const tab of this.tabs) {
       if (tab.host.id === updatedHost.id) {
-        tab.host = { ...updatedHost, addresses: [...updatedHost.addresses], tags: [...updatedHost.tags] };
+        tab.host = {
+          ...updatedHost,
+          addresses: [...updatedHost.addresses],
+          tags: [...updatedHost.tags],
+          portKnocking: [...(updatedHost.portKnocking || [])],
+        };
         changed = true;
       }
     }
     if (changed) {
       this.renderTabsBar();
-      this.renderSidePanel();
+      this.syncSidePanels();
     }
   }
 
@@ -291,7 +324,12 @@ export class TerminalView {
 
     const tab: TerminalTab = {
       id,
-      host: { ...host, addresses: [...host.addresses], tags: [...host.tags] },
+      host: {
+        ...host,
+        addresses: [...host.addresses],
+        tags: [...host.tags],
+        portKnocking: [...(host.portKnocking || [])],
+      },
       status: "connecting",
       statusMessage: "Iniciando conexao SSH...",
       connectedAddress: host.addresses[0] ?? null,
@@ -306,7 +344,6 @@ export class TerminalView {
     term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
       if (event.type !== "keydown") return true;
 
-      // Ctrl+Shift+C: Copy selection without interrupting the remote process
       if (event.ctrlKey && event.shiftKey && event.code === "KeyC") {
         const selected = term.getSelection();
         if (selected) {
@@ -315,7 +352,6 @@ export class TerminalView {
         return false;
       }
 
-      // Ctrl+Shift+V: Paste clipboard text into remote PTY
       if (event.ctrlKey && event.shiftKey && event.code === "KeyV") {
         void navigator.clipboard
           ?.readText()
@@ -354,7 +390,7 @@ export class TerminalView {
 
     this.updateVisibilityContainers();
     this.renderTabsBar();
-    this.renderSidePanel();
+    this.syncSidePanels();
 
     term.open(xtermHostEl);
     this.fitTab(tab, false);
@@ -368,6 +404,7 @@ export class TerminalView {
     tab.status = "connecting";
     tab.statusMessage = "Conectando...";
     this.renderTabsBar();
+    this.syncSidePanels();
     this.callbacks.onStateChange();
 
     try {
@@ -380,6 +417,8 @@ export class TerminalView {
         cols: tab.term.cols || tab.lastCols || 100,
         rows: tab.term.rows || tab.lastRows || 30,
         timeoutSecs: this.settings.connectTimeoutSecs,
+        portKnocking: tab.host.portKnocking || [],
+        knockDelayMs: tab.host.knockDelayMs || 150,
       });
     } catch (err) {
       const msg = typeof err === "string" ? err : String(err);
@@ -387,15 +426,34 @@ export class TerminalView {
       tab.statusMessage = msg;
       tab.term.write(`\x1b[38;2;248;113;113m[NucleoDTI] ${msg}\x1b[0m\r\n`);
       this.renderTabsBar();
-      this.renderSidePanel();
+      this.syncSidePanels();
       this.callbacks.onStateChange();
     }
+  }
+
+  private sendMacroToActiveTerminal(command: string, sendEnter: boolean): void {
+    const active = this.getActiveTab();
+    if (!active || active.status !== "connected") {
+      showToast("Nenhuma sessao SSH ativa para enviar o comando.", "info");
+      return;
+    }
+
+    const normalized = command.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
+    const payload = sendEnter ? `${normalized}\r` : normalized;
+
+    void sshWriteText(active.id, payload).catch((err) => {
+      showToast(typeof err === "string" ? err : String(err), "error");
+    });
+
+    // Immediately return keyboard focus to the active xterm.js terminal
+    this.focusActiveTerminal();
   }
 
   public async reconnectTab(sessionId: string): Promise<void> {
     const tab = this.tabs.find((t) => t.id === sessionId);
     if (!tab || tab.status === "connecting" || tab.status === "connected") return;
 
+    this.sftpPanel.removeSession(sessionId);
     tab.term.write("\r\n\x1b[38;2;56;189;248m--- Reconectando sessao SSH ---\x1b[0m\r\n");
     this.fitTab(tab, false);
     this.focusActiveTerminal();
@@ -407,12 +465,9 @@ export class TerminalView {
     if (!target) return;
 
     this.activeTabId = sessionId;
-    if (!this.hasActiveSshSession()) {
-      this.activePanel = null;
-    }
     this.updateVisibilityContainers();
     this.renderTabsBar();
-    this.renderSidePanel();
+    this.syncSidePanels();
     this.scheduleFit(true);
     this.callbacks.onStateChange();
   }
@@ -455,19 +510,16 @@ export class TerminalView {
     const [removed] = this.tabs.splice(idx, 1);
     removed.term.dispose();
     removed.paneEl.remove();
+    this.sftpPanel.removeSession(sessionId);
 
     if (this.activeTabId === sessionId) {
       const next = this.tabs[idx] || this.tabs[idx - 1] || null;
       this.activeTabId = next ? next.id : null;
     }
 
-    if (!this.hasActiveSshSession()) {
-      this.activePanel = null;
-    }
-
     this.updateVisibilityContainers();
     this.renderTabsBar();
-    this.renderSidePanel();
+    this.syncSidePanels();
     this.scheduleFit(true);
     this.callbacks.onStateChange();
   }
@@ -493,12 +545,12 @@ export class TerminalView {
       showToast(`${tab.host.name}: ${event.message}`, "error");
     }
 
-    if (!this.hasActiveSshSession()) {
-      this.activePanel = null;
+    if (event.status === "disconnected" || event.status === "error") {
+      this.sftpPanel.removeSession(tab.id);
     }
 
     this.renderTabsBar();
-    this.renderSidePanel();
+    this.syncSidePanels();
     this.callbacks.onStateChange();
 
     if (event.status === "connected" && tab.id === this.activeTabId && this.visible) {
@@ -627,70 +679,62 @@ export class TerminalView {
     `;
   }
 
-  private renderSidePanel(): void {
+  private syncSidePanels(): void {
     const active = this.getActiveTab();
-    if (!this.activePanel || !active || active.status !== "connected") {
-      this.sidePanelEl.hidden = true;
-      this.sidePanelEl.innerHTML = "";
-      return;
-    }
+    const canShowPanels = Boolean(this.visible && active && active.status === "connected");
+    const addr = active ? active.connectedAddress || active.host.addresses[0] || "" : "";
 
-    const panelConfig: Record<
-      Exclude<SidePanelType, null>,
-      { title: string; icon: string; subtitle: string; body: string }
-    > = {
-      ai: {
-        title: "Chat IA",
-        icon: icons.ai,
-        subtitle: "Assistente contextual da sessao SSH",
-        body: "Painel preparado para a Fase 2. Quando ativado, o agente de IA tera contexto do host conectado e do sistema operacional para auxiliar em diagnosticos e comandos.",
-      },
-      files: {
-        title: "Arquivos",
-        icon: icons.files,
-        subtitle: "Explorador SFTP da sessao ativa",
-        body: "Painel preparado para a Fase 2. Permitira navegar diretorios remotos, enviar e baixar arquivos diretamente sobre o canal SSH autenticado.",
-      },
-      macros: {
-        title: "Macros",
-        icon: icons.macros,
-        subtitle: "Snippets e comandos rapidos por OS",
-        body: "Painel preparado para a Fase 2. Permitira organizar e disparar sequencias de comandos recorrentes com um clique no terminal ativo.",
-      },
-    };
+    const showFiles = canShowPanels && this.panelToggles.files;
+    const showMacros = canShowPanels && this.panelToggles.macros;
+    const showAi = canShowPanels && this.panelToggles.ai;
 
-    const meta = panelConfig[this.activePanel];
-    const addr = active.connectedAddress || active.host.addresses[0] || "";
+    this.sftpPanel.setSession(
+      active ? active.id : null,
+      active ? active.host : null,
+      addr,
+      showFiles,
+    );
 
-    this.sidePanelEl.hidden = false;
-    this.sidePanelEl.innerHTML = `
-      <div class="side-panel__header">
-        <div class="side-panel__title-group">
-          <span class="side-panel__icon">${meta.icon}</span>
-          <div>
-            <h3 class="side-panel__title">${escapeHtml(meta.title)}</h3>
-            <p class="side-panel__subtitle">${escapeHtml(meta.subtitle)}</p>
+    this.macrosPanel.setVisible(showMacros);
+
+    if (showAi && active) {
+      this.aiPanelEl.hidden = false;
+      this.aiPanelEl.innerHTML = `
+        <div class="side-panel__header">
+          <div class="side-panel__title-group">
+            <span class="side-panel__icon">${icons.ai}</span>
+            <div class="side-panel__titles">
+              <h3 class="side-panel__title">Chat IA</h3>
+              <p class="side-panel__subtitle">${escapeHtml(active.host.name)}</p>
+            </div>
+          </div>
+          <button type="button" class="icon-btn" data-close-ai="true" title="Ocultar painel Chat IA">${icons.close}</button>
+        </div>
+
+        <div class="side-panel__context">
+          <div class="side-panel__context-row">
+            <span class="term-tab__dot term-tab__dot--connected"></span>
+            <strong>${escapeHtml(active.host.name)}</strong>
+          </div>
+          <code class="side-panel__endpoint">${escapeHtml(active.host.username)}@${escapeHtml(addr)}:${active.host.port}</code>
+          <span class="badge badge--os badge--compact">${escapeHtml(active.host.os)}</span>
+        </div>
+
+        <div class="side-panel__body">
+          <div class="side-panel__placeholder">
+            <div class="side-panel__placeholder-icon">${icons.ai}</div>
+            <h4>Assistente IA Contextual</h4>
+            <p>Painel preparado para a proxima fase com integracao direta ao contexto do servidor conectado e ao terminal ativo.</p>
           </div>
         </div>
-        <button type="button" class="icon-btn" data-close-panel="true" title="Fechar painel">${icons.close}</button>
-      </div>
+      `;
+    } else {
+      this.aiPanelEl.hidden = true;
+      this.aiPanelEl.innerHTML = "";
+    }
 
-      <div class="side-panel__context">
-        <div class="side-panel__context-row">
-          <span class="term-tab__dot term-tab__dot--connected"></span>
-          <strong>${escapeHtml(active.host.name)}</strong>
-        </div>
-        <code class="side-panel__endpoint">${escapeHtml(active.host.username)}@${escapeHtml(addr)}:${active.host.port}</code>
-        <span class="badge badge--os badge--compact">${escapeHtml(active.host.os)}</span>
-      </div>
-
-      <div class="side-panel__body">
-        <div class="side-panel__placeholder">
-          <div class="side-panel__placeholder-icon">${meta.icon}</div>
-          <h4>Pronto para integracao</h4>
-          <p>${escapeHtml(meta.body)}</p>
-        </div>
-      </div>
-    `;
+    const showRightDock = showMacros || showAi;
+    this.rightDockEl.hidden = !showRightDock;
+    this.rightDockEl.classList.toggle("is-stacked", showMacros && showAi);
   }
 }

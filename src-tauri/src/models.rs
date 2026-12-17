@@ -10,6 +10,19 @@ pub const ALLOWED_OS_OPTIONS: &[&str] = &[
     "Windows",
 ];
 
+pub const DEFAULT_KNOCK_DELAY_MS: u64 = 150;
+
+pub fn default_knock_delay_ms() -> u64 {
+    DEFAULT_KNOCK_DELAY_MS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortKnockRule {
+    pub protocol: String,
+    pub port: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Host {
@@ -23,6 +36,10 @@ pub struct Host {
     pub group: String,
     pub tags: Vec<String>,
     pub color: String,
+    #[serde(default)]
+    pub port_knocking: Vec<PortKnockRule>,
+    #[serde(default = "default_knock_delay_ms")]
+    pub knock_delay_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +55,40 @@ pub struct HostInput {
     pub group: String,
     pub tags: Vec<String>,
     pub color: String,
+    #[serde(default)]
+    pub port_knocking: Vec<PortKnockRule>,
+    #[serde(default = "default_knock_delay_ms")]
+    pub knock_delay_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStatusResult {
+    pub host_id: String,
+    pub online: bool,
+    pub latency_ms: Option<u64>,
+    pub checked_address: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroItem {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub command: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroInput {
+    pub id: Option<String>,
+    pub title: String,
+    pub category: String,
+    pub command: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,6 +146,10 @@ pub struct SshConnectRequest {
     pub cols: u32,
     pub rows: u32,
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub port_knocking: Vec<PortKnockRule>,
+    #[serde(default = "default_knock_delay_ms")]
+    pub knock_delay_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,4 +166,48 @@ pub struct SshStatusEvent {
     pub status: String,
     pub message: String,
     pub address: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub modified: Option<u64>,
+    pub permissions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpDirListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<SftpEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiExecRequest {
+    pub run_id: String,
+    pub host_ids: Vec<String>,
+    pub commands: String,
+    pub timeout_secs: Option<u64>,
+    pub max_concurrency: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiExecHostResult {
+    pub run_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub target: String,
+    pub status: String,
+    pub exit_code: Option<u32>,
+    pub output: String,
+    pub error: Option<String>,
+    pub duration_ms: u64,
 }

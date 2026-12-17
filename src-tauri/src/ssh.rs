@@ -7,10 +7,12 @@ use base64::Engine;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{ChannelMsg, Disconnect};
+use russh_sftp::client::SftpSession;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex};
 
-use crate::models::{SshConnectRequest, SshDataEvent, SshStatusEvent};
+use crate::models::{PortKnockRule, SshConnectRequest, SshDataEvent, SshStatusEvent};
+use crate::network::{execute_port_knocking, format_knock_sequence};
 
 pub const EVENT_SSH_DATA: &str = "ssh-data";
 pub const EVENT_SSH_STATUS: &str = "ssh-status";
@@ -21,9 +23,15 @@ enum SessionCommand {
     Close,
 }
 
+struct SessionEntry {
+    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    handle: Arc<Mutex<Option<Arc<client::Handle<ClientHandler>>>>>,
+    sftp: Arc<Mutex<Option<Arc<SftpSession>>>>,
+}
+
 #[derive(Clone)]
 pub struct SshManager {
-    sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<SessionCommand>>>>,
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
 }
 
 impl Default for SshManager {
@@ -32,7 +40,7 @@ impl Default for SshManager {
     }
 }
 
-struct ClientHandler {
+pub(crate) struct ClientHandler {
     app: AppHandle,
     session_id: String,
 }
@@ -86,11 +94,21 @@ impl SshManager {
         let session_id = req.session_id.clone();
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+        let handle_slot: Arc<Mutex<Option<Arc<client::Handle<ClientHandler>>>>> =
+            Arc::new(Mutex::new(None));
+        let sftp_slot: Arc<Mutex<Option<Arc<SftpSession>>>> = Arc::new(Mutex::new(None));
 
         {
             let mut guard = self.sessions.lock().await;
-            if let Some(prev) = guard.insert(session_id.clone(), cmd_tx) {
-                let _ = prev.send(SessionCommand::Close);
+            if let Some(prev) = guard.insert(
+                session_id.clone(),
+                SessionEntry {
+                    cmd_tx,
+                    handle: Arc::clone(&handle_slot),
+                    sftp: Arc::clone(&sftp_slot),
+                },
+            ) {
+                let _ = prev.cmd_tx.send(SessionCommand::Close);
             }
         }
 
@@ -100,6 +118,7 @@ impl SshManager {
             run_ssh_session(
                 app,
                 sessions,
+                handle_slot,
                 session_id,
                 addresses,
                 port,
@@ -108,6 +127,8 @@ impl SshManager {
                 cols,
                 rows,
                 Duration::from_secs(timeout_secs),
+                req.port_knocking,
+                req.knock_delay_ms,
                 cmd_rx,
             )
             .await;
@@ -118,8 +139,10 @@ impl SshManager {
 
     pub async fn write_input(&self, session_id: &str, data: Vec<u8>) -> Result<(), String> {
         let guard = self.sessions.lock().await;
-        if let Some(tx) = guard.get(session_id) {
-            tx.send(SessionCommand::Input(data))
+        if let Some(entry) = guard.get(session_id) {
+            entry
+                .cmd_tx
+                .send(SessionCommand::Input(data))
                 .map_err(|_| "Sessao SSH encerrada.".to_string())?;
             Ok(())
         } else {
@@ -129,8 +152,8 @@ impl SshManager {
 
     pub async fn resize(&self, session_id: &str, cols: u32, rows: u32) -> Result<(), String> {
         let guard = self.sessions.lock().await;
-        if let Some(tx) = guard.get(session_id) {
-            let _ = tx.send(SessionCommand::Resize {
+        if let Some(entry) = guard.get(session_id) {
+            let _ = entry.cmd_tx.send(SessionCommand::Resize {
                 cols: cols.max(20),
                 rows: rows.max(5),
             });
@@ -139,25 +162,103 @@ impl SshManager {
     }
 
     pub async fn disconnect(&self, session_id: &str) -> Result<(), String> {
-        let mut guard = self.sessions.lock().await;
-        if let Some(tx) = guard.remove(session_id) {
-            let _ = tx.send(SessionCommand::Close);
+        let removed = {
+            let mut guard = self.sessions.lock().await;
+            guard.remove(session_id)
+        };
+        if let Some(entry) = removed {
+            let _ = entry.cmd_tx.send(SessionCommand::Close);
+            close_cached_sftp(&entry.sftp).await;
         }
         Ok(())
     }
 
     pub async fn disconnect_all(&self) {
-        let mut guard = self.sessions.lock().await;
-        for (_, tx) in guard.drain() {
-            let _ = tx.send(SessionCommand::Close);
+        let entries: Vec<SessionEntry> = {
+            let mut guard = self.sessions.lock().await;
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in entries {
+            let _ = entry.cmd_tx.send(SessionCommand::Close);
+            close_cached_sftp(&entry.sftp).await;
         }
+    }
+
+    /// Returns a cached SFTP session bound to the active SSH tab, opening the SFTP
+    /// subsystem channel lazily on the existing authenticated russh connection.
+    pub async fn get_or_open_sftp(&self, session_id: &str) -> Result<Arc<SftpSession>, String> {
+        let (handle_slot, sftp_slot) = {
+            let guard = self.sessions.lock().await;
+            let entry = guard
+                .get(session_id)
+                .ok_or_else(|| "Sessao SSH nao encontrada ou desconectada.".to_string())?;
+            (Arc::clone(&entry.handle), Arc::clone(&entry.sftp))
+        };
+
+        let mut sftp_guard = sftp_slot.lock().await;
+        if let Some(existing) = sftp_guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+
+        let ssh_handle = {
+            let h_guard = handle_slot.lock().await;
+            h_guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "Aguarde a autenticacao SSH concluir antes de abrir o SFTP.".to_string())?
+        };
+
+        let channel = ssh_handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("Falha ao abrir canal SFTP: {}", e))?;
+
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| {
+                format!(
+                    "Subsistema SFTP indisponivel neste servidor (detalhe: {}).",
+                    e
+                )
+            })?;
+
+        let sftp = SftpSession::new(channel.into_stream())
+            .await
+            .map_err(|e| format!("Falha ao inicializar sessao SFTP: {}", e))?;
+
+        let arc = Arc::new(sftp);
+        *sftp_guard = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Resets cached SFTP session if a transport error occurs so the next attempt can re-open cleanly.
+    pub async fn reset_sftp(&self, session_id: &str) {
+        let sftp_slot = {
+            let guard = self.sessions.lock().await;
+            guard.get(session_id).map(|e| Arc::clone(&e.sftp))
+        };
+        if let Some(slot) = sftp_slot {
+            close_cached_sftp(&slot).await;
+        }
+    }
+}
+
+async fn close_cached_sftp(slot: &Arc<Mutex<Option<Arc<SftpSession>>>>) {
+    let taken = {
+        let mut guard = slot.lock().await;
+        guard.take()
+    };
+    if let Some(sftp) = taken {
+        let _ = sftp.close().await;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_ssh_session(
     app: AppHandle,
-    sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<SessionCommand>>>>,
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    handle_slot: Arc<Mutex<Option<Arc<client::Handle<ClientHandler>>>>>,
     session_id: String,
     addresses: Vec<String>,
     port: u16,
@@ -166,6 +267,8 @@ async fn run_ssh_session(
     initial_cols: u32,
     initial_rows: u32,
     connect_timeout: Duration,
+    port_knocking: Vec<PortKnockRule>,
+    knock_delay_ms: u64,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
 ) {
     let mut latest_cols = initial_cols;
@@ -175,6 +278,29 @@ async fn run_ssh_session(
     let mut last_error = String::from("Falha ao estabelecer conexao SSH.");
 
     for (idx, addr) in addresses.iter().enumerate() {
+        if !port_knocking.is_empty() {
+            let seq = format_knock_sequence(&port_knocking);
+            let knock_msg = format!("Executando Port Knocking em {} ({})...", addr, seq);
+            emit_status(&app, &session_id, "connecting", &knock_msg, Some(addr.clone()));
+            emit_terminal_notice(&app, &session_id, &knock_msg);
+
+            let mut cancelled = false;
+            tokio::select! {
+                _ = execute_port_knocking(addr, &port_knocking, knock_delay_ms) => {}
+                should_cancel = wait_for_cancel_or_resize(&mut cmd_rx, &mut latest_cols, &mut latest_rows) => {
+                    if should_cancel {
+                        cancelled = true;
+                    }
+                }
+            }
+
+            if cancelled {
+                cleanup_session(&sessions, &session_id).await;
+                emit_status(&app, &session_id, "disconnected", "Conexao cancelada.", None);
+                return;
+            }
+        }
+
         let attempt_msg = if addresses.len() > 1 {
             format!(
                 "Conectando a {}:{} (endereco {}/{})...",
@@ -261,7 +387,7 @@ async fn run_ssh_session(
         &format!("Autenticando usuario '{}' em {}:{}...", username, connected_addr, port),
     );
 
-    match authenticate_session(&mut handle, &username, &password).await {
+    match authenticate_handle(&mut handle, &username, &password).await {
         Ok(true) => {}
         Ok(false) => {
             let msg = format!(
@@ -285,7 +411,13 @@ async fn run_ssh_session(
         }
     }
 
-    let channel = match handle.channel_open_session().await {
+    let shared_handle = Arc::new(handle);
+    {
+        let mut slot = handle_slot.lock().await;
+        *slot = Some(Arc::clone(&shared_handle));
+    }
+
+    let channel = match shared_handle.channel_open_session().await {
         Ok(ch) => ch,
         Err(err) => {
             let msg = format!("Falha ao abrir canal SSH: {}", err);
@@ -360,7 +492,7 @@ async fn run_ssh_session(
                         exit_reason = String::from("Sessao encerrada pelo usuario.");
                         let _ = write_half.eof().await;
                         let _ = write_half.close().await;
-                        let _ = handle
+                        let _ = shared_handle
                             .disconnect(Disconnect::ByApplication, "User closed tab", "pt-BR")
                             .await;
                         break;
@@ -392,15 +524,15 @@ async fn wait_for_cancel_or_resize(
     }
 }
 
-async fn authenticate_session(
-    handle: &mut client::Handle<ClientHandler>,
+pub(crate) async fn authenticate_handle<H: client::Handler>(
+    handle: &mut client::Handle<H>,
     username: &str,
     password: &str,
 ) -> Result<bool, russh::Error> {
-    if password.is_empty() {
-        if matches!(handle.authenticate_none(username).await?, AuthResult::Success) {
-            return Ok(true);
-        }
+    if password.is_empty()
+        && matches!(handle.authenticate_none(username).await?, AuthResult::Success)
+    {
+        return Ok(true);
     }
 
     if matches!(
@@ -410,7 +542,7 @@ async fn authenticate_session(
         return Ok(true);
     }
 
-    // Fallback to keyboard-interactive (widely used by FortiOS, Palo Alto, ESXi, and PAM-backed Linux hosts).
+    // Fallback to keyboard-interactive (FortiOS, Palo Alto, ESXi, PAM-backed Linux hosts).
     let mut response = handle
         .authenticate_keyboard_interactive_start(username, None)
         .await?;
@@ -435,11 +567,16 @@ async fn authenticate_session(
 }
 
 async fn cleanup_session(
-    sessions: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<SessionCommand>>>>,
+    sessions: &Arc<Mutex<HashMap<String, SessionEntry>>>,
     session_id: &str,
 ) {
-    let mut guard = sessions.lock().await;
-    guard.remove(session_id);
+    let removed = {
+        let mut guard = sessions.lock().await;
+        guard.remove(session_id)
+    };
+    if let Some(entry) = removed {
+        close_cached_sftp(&entry.sftp).await;
+    }
 }
 
 fn emit_raw_bytes(app: &AppHandle, session_id: &str, bytes: &[u8]) {

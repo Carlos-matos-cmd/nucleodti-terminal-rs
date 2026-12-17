@@ -20,7 +20,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 russh = { version = "0.66", default-features = false, features = [
   "ring",
   "flate2",
@@ -36,6 +36,8 @@ russh = { version = "0.66", default-features = false, features = [
   "key-encryption",
   "hash-sha1",
 ] }
+russh-sftp = "4"
+tauri-plugin-dialog = "2"
 dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"

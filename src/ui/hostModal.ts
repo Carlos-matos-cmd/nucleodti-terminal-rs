@@ -1,11 +1,23 @@
 import { icons } from "../icons";
-import { ENV_COLOR_PRESETS, OS_OPTIONS, type Host, type HostInput } from "../types";
+import {
+  ENV_COLOR_PRESETS,
+  OS_OPTIONS,
+  type Host,
+  type HostInput,
+  type KnockProtocol,
+  type PortKnockRule,
+} from "../types";
 import { escapeHtml, notifyModalClosed } from "./modal";
 
 export interface HostModalOptions {
   host?: Host;
   existingGroups: string[];
   onSave: (input: HostInput) => Promise<void>;
+}
+
+interface KnockDraft {
+  protocol: KnockProtocol;
+  port: string;
 }
 
 export function openHostModal(options: HostModalOptions): void {
@@ -17,6 +29,13 @@ export function openHostModal(options: HostModalOptions): void {
   let selectedColor = host?.color || "#3B82F6";
   let showPassword = false;
   let saving = false;
+
+  let knockDrafts: KnockDraft[] = (host?.portKnocking || []).map((r) => ({
+    protocol: r.protocol === "udp" ? "udp" : "tcp",
+    port: String(r.port),
+  }));
+  let knockExpanded = knockDrafts.length > 0;
+  const initialKnockDelay = host?.knockDelayMs || 150;
 
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
@@ -178,6 +197,45 @@ export function openHostModal(options: HostModalOptions): void {
               </label>
             </div>
           </div>
+
+          <div class="form-field form-field--full">
+            <div class="collapsible ${knockExpanded ? "is-open" : ""}" id="knock-section">
+              <button type="button" class="collapsible__header" id="btn-toggle-knock" aria-expanded="${knockExpanded ? "true" : "false"}">
+                <span class="collapsible__title">
+                  <span class="collapsible__chevron">${icons.chevron}</span>
+                  <span class="collapsible__icon">${icons.shield}</span>
+                  <span>Port Knocking</span>
+                </span>
+                <span class="badge badge--os badge--compact" id="knock-count-badge">
+                  ${knockDrafts.length > 0 ? `${knockDrafts.length} ${knockDrafts.length === 1 ? "porta" : "portas"}` : "Opcional"}
+                </span>
+              </button>
+
+              <div class="collapsible__body" id="knock-body" ${knockExpanded ? "" : "hidden"}>
+                <div class="knock-toolbar">
+                  <div class="knock-delay-wrap">
+                    <label class="form-label" for="host-knock-delay">Intervalo (ms)</label>
+                    <input
+                      id="host-knock-delay"
+                      type="number"
+                      class="input input--sm knock-delay-input"
+                      min="20"
+                      max="2000"
+                      step="10"
+                      value="${initialKnockDelay}"
+                    />
+                  </div>
+                  <button type="button" class="btn btn--xs btn--subtle" id="btn-add-knock">
+                    <span class="btn__icon">${icons.plus}</span>
+                    <span>Adicionar Porta</span>
+                  </button>
+                </div>
+
+                <div class="knock-list" id="knock-list"></div>
+                <p class="form-hint">Sequencia de batidas TCP/UDP enviada automaticamente antes de iniciar a sessao SSH.</p>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -203,6 +261,14 @@ export function openHostModal(options: HostModalOptions): void {
   const colorInput = backdrop.querySelector<HTMLInputElement>("#host-color-input")!;
   const colorHexEl = backdrop.querySelector<HTMLElement>("#host-color-hex")!;
   const saveBtn = backdrop.querySelector<HTMLButtonElement>("#btn-save-host")!;
+
+  const knockSectionEl = backdrop.querySelector<HTMLElement>("#knock-section")!;
+  const knockToggleBtn = backdrop.querySelector<HTMLButtonElement>("#btn-toggle-knock")!;
+  const knockBodyEl = backdrop.querySelector<HTMLElement>("#knock-body")!;
+  const knockListEl = backdrop.querySelector<HTMLElement>("#knock-list")!;
+  const knockAddBtn = backdrop.querySelector<HTMLButtonElement>("#btn-add-knock")!;
+  const knockCountBadge = backdrop.querySelector<HTMLElement>("#knock-count-badge")!;
+  const knockDelayInput = backdrop.querySelector<HTMLInputElement>("#host-knock-delay")!;
 
   const showError = (msg: string | null) => {
     if (!msg) {
@@ -249,6 +315,54 @@ export function openHostModal(options: HostModalOptions): void {
     if (typeof focusIndex === "number") {
       const target = addressListEl.querySelector<HTMLInputElement>(`input[data-idx="${focusIndex}"]`);
       target?.focus();
+    }
+  };
+
+  const renderKnockRules = (focusIndex?: number) => {
+    knockCountBadge.textContent =
+      knockDrafts.length > 0
+        ? `${knockDrafts.length} ${knockDrafts.length === 1 ? "porta" : "portas"}`
+        : "Opcional";
+
+    if (knockDrafts.length === 0) {
+      knockListEl.innerHTML = `<div class="knock-empty">Nenhuma porta configurada. Clique em "+ Adicionar Porta" para definir a sequencia.</div>`;
+      return;
+    }
+
+    knockListEl.innerHTML = knockDrafts
+      .map(
+        (rule, idx) => `
+        <div class="knock-row" data-knock-idx="${idx}">
+          <span class="knock-row__step">#${idx + 1}</span>
+          <select class="input input--sm select knock-proto-select" data-knock-idx="${idx}" aria-label="Protocolo">
+            <option value="tcp" ${rule.protocol === "tcp" ? "selected" : ""}>TCP</option>
+            <option value="udp" ${rule.protocol === "udp" ? "selected" : ""}>UDP</option>
+          </select>
+          <input
+            type="number"
+            class="input input--sm knock-port-input"
+            data-knock-idx="${idx}"
+            min="1"
+            max="65535"
+            placeholder="Porta (ex: 7000)"
+            value="${escapeHtml(rule.port)}"
+          />
+          <button
+            type="button"
+            class="btn-knock-remove"
+            data-knock-remove="${idx}"
+            title="Remover porta"
+            aria-label="Remover porta ${idx + 1}"
+          >${icons.minus}</button>
+        </div>
+      `,
+      )
+      .join("");
+
+    if (typeof focusIndex === "number") {
+      knockListEl
+        .querySelector<HTMLInputElement>(`.knock-port-input[data-knock-idx="${focusIndex}"]`)
+        ?.focus();
     }
   };
 
@@ -375,6 +489,46 @@ export function openHostModal(options: HostModalOptions): void {
 
   colorInput.addEventListener("input", () => updateColor(colorInput.value));
 
+  knockToggleBtn.addEventListener("click", () => {
+    knockExpanded = !knockExpanded;
+    knockSectionEl.classList.toggle("is-open", knockExpanded);
+    knockToggleBtn.setAttribute("aria-expanded", knockExpanded ? "true" : "false");
+    knockBodyEl.hidden = !knockExpanded;
+  });
+
+  knockAddBtn.addEventListener("click", () => {
+    knockDrafts.push({ protocol: "tcp", port: "" });
+    renderKnockRules(knockDrafts.length - 1);
+  });
+
+  knockListEl.addEventListener("change", (event) => {
+    const select = (event.target as HTMLElement).closest<HTMLSelectElement>(".knock-proto-select");
+    if (!select) return;
+    const idx = Number(select.dataset.knockIdx);
+    if (!Number.isNaN(idx) && knockDrafts[idx]) {
+      knockDrafts[idx].protocol = select.value === "udp" ? "udp" : "tcp";
+    }
+  });
+
+  knockListEl.addEventListener("input", (event) => {
+    const input = (event.target as HTMLElement).closest<HTMLInputElement>(".knock-port-input");
+    if (!input) return;
+    const idx = Number(input.dataset.knockIdx);
+    if (!Number.isNaN(idx) && knockDrafts[idx]) {
+      knockDrafts[idx].port = input.value;
+    }
+  });
+
+  knockListEl.addEventListener("click", (event) => {
+    const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-knock-remove]");
+    if (!btn) return;
+    const idx = Number(btn.dataset.knockRemove);
+    if (!Number.isNaN(idx)) {
+      knockDrafts.splice(idx, 1);
+      renderKnockRules();
+    }
+  });
+
   backdrop.addEventListener("click", (event) => {
     if (event.target === backdrop && !saving) {
       closeModal();
@@ -417,6 +571,31 @@ export function openHostModal(options: HostModalOptions): void {
       return;
     }
 
+    const portKnocking: PortKnockRule[] = [];
+    for (let i = 0; i < knockDrafts.length; i += 1) {
+      const draft = knockDrafts[i];
+      if (!draft.port.trim()) continue;
+      const knockPort = Number(draft.port);
+      if (!Number.isFinite(knockPort) || knockPort < 1 || knockPort > 65535) {
+        if (!knockExpanded) {
+          knockExpanded = true;
+          knockSectionEl.classList.add("is-open");
+          knockBodyEl.hidden = false;
+        }
+        showError(`Porta invalida na regra #${i + 1} de Port Knocking (use 1 a 65535).`);
+        knockListEl.querySelector<HTMLInputElement>(`.knock-port-input[data-knock-idx="${i}"]`)?.focus();
+        return;
+      }
+      portKnocking.push({
+        protocol: draft.protocol === "udp" ? "udp" : "tcp",
+        port: Math.trunc(knockPort),
+      });
+    }
+
+    const rawDelay = Number(knockDelayInput.value);
+    const knockDelayMs =
+      Number.isFinite(rawDelay) && rawDelay >= 20 && rawDelay <= 2000 ? Math.trunc(rawDelay) : 150;
+
     showError(null);
     saving = true;
     saveBtn.disabled = true;
@@ -434,6 +613,8 @@ export function openHostModal(options: HostModalOptions): void {
         group,
         tags: [...tags],
         color: selectedColor,
+        portKnocking,
+        knockDelayMs,
       });
       closeModal();
     } catch (err) {
@@ -446,6 +627,7 @@ export function openHostModal(options: HostModalOptions): void {
 
   renderAddresses();
   renderTags();
+  renderKnockRules();
   window.addEventListener("keydown", onKeyDown, true);
   document.body.appendChild(backdrop);
 

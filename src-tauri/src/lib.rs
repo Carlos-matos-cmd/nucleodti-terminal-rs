@@ -1,10 +1,18 @@
 mod models;
+mod multi_exec;
+mod network;
+mod sftp;
 mod ssh;
 mod storage;
 
+use std::collections::HashSet;
+
 use tauri::{AppHandle, Manager, State};
 
-use crate::models::{AppInfo, AppSettings, Host, HostInput, SshConnectRequest};
+use crate::models::{
+    AppInfo, AppSettings, Host, HostInput, HostStatusResult, MacroInput, MacroItem,
+    MultiExecHostResult, MultiExecRequest, SftpDirListing, SshConnectRequest,
+};
 use crate::ssh::SshManager;
 use crate::storage::Storage;
 
@@ -33,6 +41,41 @@ fn save_host(storage: State<'_, Storage>, host: HostInput) -> Result<Host, Strin
 #[tauri::command]
 fn delete_host(storage: State<'_, Storage>, host_id: String) -> Result<(), String> {
     storage.delete_host(&host_id)
+}
+
+#[tauri::command]
+async fn check_hosts_status(
+    storage: State<'_, Storage>,
+    host_ids: Option<Vec<String>>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<HostStatusResult>, String> {
+    let all_hosts = storage.list_hosts()?;
+    let hosts_to_check = match host_ids {
+        Some(ids) if !ids.is_empty() => {
+            let filter: HashSet<String> = ids.into_iter().collect();
+            all_hosts
+                .into_iter()
+                .filter(|h| filter.contains(&h.id))
+                .collect()
+        }
+        _ => all_hosts,
+    };
+    Ok(network::probe_hosts_tcp(hosts_to_check, timeout_ms).await)
+}
+
+#[tauri::command]
+fn list_macros(storage: State<'_, Storage>) -> Result<Vec<MacroItem>, String> {
+    storage.list_macros()
+}
+
+#[tauri::command]
+fn save_macro(storage: State<'_, Storage>, item: MacroInput) -> Result<MacroItem, String> {
+    storage.save_macro(item)
+}
+
+#[tauri::command]
+fn delete_macro(storage: State<'_, Storage>, macro_id: String) -> Result<(), String> {
+    storage.delete_macro(&macro_id)
 }
 
 #[tauri::command]
@@ -78,12 +121,122 @@ async fn ssh_disconnect(ssh: State<'_, SshManager>, session_id: String) -> Resul
     ssh.disconnect(&session_id).await
 }
 
+#[tauri::command]
+async fn sftp_list_dir(
+    ssh: State<'_, SshManager>,
+    session_id: String,
+    path: Option<String>,
+) -> Result<SftpDirListing, String> {
+    let sftp_session = ssh.get_or_open_sftp(&session_id).await?;
+    let res = sftp::list_dir(&sftp_session, path).await;
+    if res.is_err() {
+        // If the remote channel died, reset cache so retry can open a fresh channel
+        ssh.reset_sftp(&session_id).await;
+    }
+    res
+}
+
+#[tauri::command]
+async fn sftp_upload_file(
+    ssh: State<'_, SshManager>,
+    session_id: String,
+    local_path: String,
+    remote_dir: String,
+) -> Result<String, String> {
+    let sftp_session = ssh.get_or_open_sftp(&session_id).await?;
+    sftp::upload_file(&sftp_session, &local_path, &remote_dir).await
+}
+
+#[tauri::command]
+async fn sftp_download_file(
+    ssh: State<'_, SshManager>,
+    session_id: String,
+    remote_path: String,
+    local_path: String,
+) -> Result<u64, String> {
+    let sftp_session = ssh.get_or_open_sftp(&session_id).await?;
+    sftp::download_file(&sftp_session, &remote_path, &local_path).await
+}
+
+#[tauri::command]
+async fn sftp_create_dir(
+    ssh: State<'_, SshManager>,
+    session_id: String,
+    path: String,
+) -> Result<(), String> {
+    let sftp_session = ssh.get_or_open_sftp(&session_id).await?;
+    sftp::create_dir(&sftp_session, &path).await
+}
+
+#[tauri::command]
+async fn sftp_rename(
+    ssh: State<'_, SshManager>,
+    session_id: String,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    let sftp_session = ssh.get_or_open_sftp(&session_id).await?;
+    sftp::rename(&sftp_session, &old_path, &new_path).await
+}
+
+#[tauri::command]
+async fn sftp_delete(
+    ssh: State<'_, SshManager>,
+    session_id: String,
+    path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    let sftp_session = ssh.get_or_open_sftp(&session_id).await?;
+    sftp::delete(&sftp_session, &path, is_dir).await
+}
+
+#[tauri::command]
+async fn exec_multi_host(
+    app: AppHandle,
+    storage: State<'_, Storage>,
+    request: MultiExecRequest,
+) -> Result<Vec<MultiExecHostResult>, String> {
+    let commands = request.commands.trim().to_string();
+    if commands.is_empty() {
+        return Err("Informe ao menos um comando para executar.".to_string());
+    }
+    if request.host_ids.is_empty() {
+        return Err("Selecione ao menos um host.".to_string());
+    }
+
+    let selected_ids: HashSet<String> = request.host_ids.iter().cloned().collect();
+    let all_hosts = storage.list_hosts()?;
+    let ordered_hosts: Vec<Host> = request
+        .host_ids
+        .iter()
+        .filter_map(|id| all_hosts.iter().find(|h| &h.id == id && selected_ids.contains(&h.id)).cloned())
+        .collect();
+
+    if ordered_hosts.is_empty() {
+        return Err("Nenhum dos hosts selecionados foi encontrado.".to_string());
+    }
+
+    let timeout_secs = request.timeout_secs.unwrap_or(20);
+    let max_concurrency = request.max_concurrency.unwrap_or(6);
+
+    Ok(multi_exec::run_multi_host_exec(
+        app,
+        request.run_id,
+        ordered_hosts,
+        commands,
+        timeout_secs,
+        max_concurrency,
+    )
+    .await)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let storage = Storage::new().expect("Falha ao inicializar pasta .nucleodti-terminal");
     let ssh_manager = SshManager::new();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(storage)
         .manage(ssh_manager)
         .invoke_handler(tauri::generate_handler![
@@ -91,12 +244,23 @@ pub fn run() {
             list_hosts,
             save_host,
             delete_host,
+            check_hosts_status,
+            list_macros,
+            save_macro,
+            delete_macro,
             get_settings,
             save_settings,
             ssh_connect,
             ssh_write,
             ssh_resize,
             ssh_disconnect,
+            sftp_list_dir,
+            sftp_upload_file,
+            sftp_download_file,
+            sftp_create_dir,
+            sftp_rename,
+            sftp_delete,
+            exec_multi_host,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {

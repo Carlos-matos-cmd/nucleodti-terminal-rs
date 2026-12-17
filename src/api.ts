@@ -2,12 +2,19 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 import type {
   AppInfo,
   AppSettings,
   Host,
   HostInput,
+  HostStatusResult,
+  MacroInput,
+  MacroItem,
+  MultiExecHostResult,
+  MultiExecRequest,
+  SftpDirListing,
   SshConnectRequest,
   SshDataEvent,
   SshStatusEvent,
@@ -51,6 +58,28 @@ export async function deleteHost(hostId: string): Promise<void> {
   return invoke<void>("delete_host", { hostId });
 }
 
+export async function checkHostsStatus(
+  hostIds?: string[],
+  timeoutMs = 1500,
+): Promise<HostStatusResult[]> {
+  return invoke<HostStatusResult[]>("check_hosts_status", {
+    hostIds: hostIds && hostIds.length > 0 ? hostIds : null,
+    timeoutMs,
+  });
+}
+
+export async function listMacros(): Promise<MacroItem[]> {
+  return invoke<MacroItem[]>("list_macros");
+}
+
+export async function saveMacro(item: MacroInput): Promise<MacroItem> {
+  return invoke<MacroItem>("save_macro", { item });
+}
+
+export async function deleteMacro(macroId: string): Promise<void> {
+  return invoke<void>("delete_macro", { macroId });
+}
+
 export async function getSettings(): Promise<AppSettings> {
   return invoke<AppSettings>("get_settings");
 }
@@ -76,6 +105,81 @@ export async function sshDisconnect(sessionId: string): Promise<void> {
   return invoke<void>("ssh_disconnect", { sessionId });
 }
 
+export async function sftpListDir(sessionId: string, path?: string): Promise<SftpDirListing> {
+  return invoke<SftpDirListing>("sftp_list_dir", {
+    sessionId,
+    path: path ?? null,
+  });
+}
+
+export async function sftpUploadFile(
+  sessionId: string,
+  localPath: string,
+  remoteDir: string,
+): Promise<string> {
+  return invoke<string>("sftp_upload_file", {
+    sessionId,
+    localPath,
+    remoteDir,
+  });
+}
+
+export async function sftpDownloadFile(
+  sessionId: string,
+  remotePath: string,
+  localPath: string,
+): Promise<number> {
+  return invoke<number>("sftp_download_file", {
+    sessionId,
+    remotePath,
+    localPath,
+  });
+}
+
+export async function sftpCreateDir(sessionId: string, path: string): Promise<void> {
+  return invoke<void>("sftp_create_dir", { sessionId, path });
+}
+
+export async function sftpRename(
+  sessionId: string,
+  oldPath: string,
+  newPath: string,
+): Promise<void> {
+  return invoke<void>("sftp_rename", { sessionId, oldPath, newPath });
+}
+
+export async function sftpDelete(
+  sessionId: string,
+  path: string,
+  isDir: boolean,
+): Promise<void> {
+  return invoke<void>("sftp_delete", { sessionId, path, isDir });
+}
+
+export async function pickUploadFiles(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const selected = await openDialog({
+    multiple: true,
+    directory: false,
+    title: "Selecionar arquivo(s) para envio SFTP",
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function pickDownloadDestination(defaultFileName: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const target = await saveDialog({
+    title: "Salvar arquivo baixado via SFTP",
+    defaultPath: defaultFileName,
+  });
+  return target ?? null;
+}
+
+export async function execMultiHost(request: MultiExecRequest): Promise<MultiExecHostResult[]> {
+  return invoke<MultiExecHostResult[]>("exec_multi_host", { request });
+}
+
 export async function onSshData(handler: (event: SshDataEvent) => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) {
     return () => {};
@@ -88,6 +192,15 @@ export async function onSshStatus(handler: (event: SshStatusEvent) => void): Pro
     return () => {};
   }
   return listen<SshStatusEvent>("ssh-status", (ev) => handler(ev.payload));
+}
+
+export async function onMultiExecProgress(
+  handler: (event: MultiExecHostResult) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<MultiExecHostResult>("multi-exec-progress", (ev) => handler(ev.payload));
 }
 
 export function decodeBase64ToBytes(b64: string): Uint8Array {

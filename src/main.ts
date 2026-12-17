@@ -1,28 +1,43 @@
 import "./styles/main.css";
 
 import {
+  checkHostsStatus,
   deleteHost,
+  deleteMacro,
   destroyWindow,
   getAppInfo,
   getSettings,
   isWindowMaximized,
   listHosts,
+  listMacros,
   minimizeWindow,
   onSshData,
   onSshStatus,
   onWindowResized,
   saveHost,
+  saveMacro,
   saveSettings,
   startWindowDragging,
   toggleMaximizeWindow,
 } from "./api";
 import { icons } from "./icons";
-import type { ActiveView, AppInfo, AppSettings, Host, SidePanelType } from "./types";
+import type {
+  ActiveView,
+  AppInfo,
+  AppSettings,
+  Host,
+  HostProbeState,
+  MacroInput,
+  MacroItem,
+  PanelTogglesState,
+  SidePanelKey,
+} from "./types";
 import { openAboutModal } from "./ui/aboutModal";
 import { openConfigModal } from "./ui/configModal";
 import { openHostModal } from "./ui/hostModal";
 import { HostsView } from "./ui/hostsView";
 import { confirmDialog, escapeHtml, setModalClosedCallback, showToast } from "./ui/modal";
+import { openMultiExecModal } from "./ui/multiExecModal";
 import { TerminalView } from "./ui/terminalView";
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -44,9 +59,15 @@ class AppController {
   };
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
   private hosts: Host[] = [];
+  private macros: MacroItem[] = [];
   private activeView: ActiveView = "hosts";
-  private activePanel: SidePanelType = null;
+  private panelToggles: PanelTogglesState = {
+    ai: false,
+    files: false,
+    macros: false,
+  };
   private maximized = false;
+  private statusProbeCounter = 0;
 
   private hostsView!: HostsView;
   private terminalView!: TerminalView;
@@ -56,7 +77,7 @@ class AppController {
   private navHostsBtn!: HTMLButtonElement;
   private navTerminalBtn!: HTMLButtonElement;
   private navTerminalBadge!: HTMLElement;
-  private panelButtons!: Record<Exclude<SidePanelType, null>, HTMLButtonElement>;
+  private panelButtons!: Record<SidePanelKey, HTMLButtonElement>;
   private aboutVersionBadge!: HTMLElement;
   private maxBtn!: HTMLButtonElement;
 
@@ -72,12 +93,16 @@ class AppController {
       onEditHost: (host) => this.openEditHostModal(host),
       onDeleteHost: (host) => void this.handleDeleteHost(host),
       onConnectHost: (host) => void this.handleConnectHost(host),
+      onRefreshStatus: () => void this.refreshHostsStatus(),
+      onOpenMultiExec: () => this.openMultiExec(),
     });
 
     this.terminalView = new TerminalView(this.terminalPane, this.settings, {
       onStateChange: () => this.syncTopBarState(),
       onGoToHosts: () => this.switchView("hosts"),
-      onRequestClosePanel: () => this.setSidePanel(null),
+      onRequestClosePanel: (panel) => this.togglePanel(panel, false),
+      onSaveMacro: (input) => this.handleSaveMacro(input),
+      onDeleteMacro: (macro) => this.handleDeleteMacro(macro),
     });
 
     setModalClosedCallback(() => {
@@ -88,23 +113,31 @@ class AppController {
 
     this.wireTopBarEvents();
 
-    const [info, settings, hosts, maximized] = await Promise.all([
+    const [info, settings, hosts, macros, maximized] = await Promise.all([
       getAppInfo().catch(() => this.appInfo),
       getSettings().catch(() => ({ ...DEFAULT_SETTINGS })),
       listHosts().catch(() => [] as Host[]),
+      listMacros().catch(() => [] as MacroItem[]),
       isWindowMaximized().catch(() => false),
     ]);
 
     this.appInfo = info;
     this.settings = settings;
     this.hosts = hosts;
+    this.macros = macros;
     this.maximized = maximized;
 
     this.aboutVersionBadge.textContent = `v${this.appInfo.version}`;
     this.updateMaximizeButton();
     this.hostsView.setHosts(this.hosts);
+    this.terminalView.setMacros(this.macros);
     this.terminalView.applySettings(this.settings);
     this.syncTopBarState();
+
+    // Automatically check TCP online status and latency on initial load
+    if (this.hosts.length > 0) {
+      void this.refreshHostsStatus();
+    }
 
     await Promise.all([
       onSshData((ev) => this.terminalView.handleDataEvent(ev)),
@@ -156,8 +189,7 @@ class AppController {
                 id="toggle-ai"
                 data-panel="ai"
                 aria-pressed="false"
-                disabled
-                title="Disponivel quando houver sessao SSH ativa"
+                title="Alternar painel Chat IA (exibido no Terminal com sessao SSH ativa)"
               >
                 <span class="nav-pill__icon">${icons.ai}</span>
                 <span>Chat IA</span>
@@ -168,8 +200,7 @@ class AppController {
                 id="toggle-files"
                 data-panel="files"
                 aria-pressed="false"
-                disabled
-                title="Disponivel quando houver sessao SSH ativa"
+                title="Alternar painel Arquivos SFTP (exibido no Terminal com sessao SSH ativa)"
               >
                 <span class="nav-pill__icon">${icons.files}</span>
                 <span>Arquivos</span>
@@ -180,8 +211,7 @@ class AppController {
                 id="toggle-macros"
                 data-panel="macros"
                 aria-pressed="false"
-                disabled
-                title="Disponivel quando houver sessao SSH ativa"
+                title="Alternar painel Macros (exibido no Terminal com sessao SSH ativa)"
               >
                 <span class="nav-pill__icon">${icons.macros}</span>
                 <span>Macros</span>
@@ -243,7 +273,6 @@ class AppController {
   private wireTopBarEvents(): void {
     const topbar = this.root.querySelector<HTMLElement>("#topbar")!;
 
-    // Drag window from empty topbar areas & double-click to maximize/restore
     topbar.addEventListener("mousedown", (event) => {
       if (event.button !== 0) return;
       const target = event.target as HTMLElement;
@@ -261,16 +290,9 @@ class AppController {
     this.navHostsBtn.addEventListener("click", () => this.switchView("hosts"));
     this.navTerminalBtn.addEventListener("click", () => this.switchView("terminal"));
 
-    (Object.keys(this.panelButtons) as Array<Exclude<SidePanelType, null>>).forEach((panelKey) => {
+    (Object.keys(this.panelButtons) as SidePanelKey[]).forEach((panelKey) => {
       this.panelButtons[panelKey].addEventListener("click", () => {
-        if (!this.terminalView.hasActiveSshSession()) {
-          return;
-        }
-        if (this.activeView !== "terminal") {
-          this.switchView("terminal");
-        }
-        const next: SidePanelType = this.activePanel === panelKey ? null : panelKey;
-        this.setSidePanel(next);
+        this.togglePanel(panelKey);
       });
     });
 
@@ -324,11 +346,16 @@ class AppController {
     this.syncTopBarState();
   }
 
-  private setSidePanel(panel: SidePanelType): void {
-    this.activePanel = panel && this.terminalView.hasActiveSshSession() ? panel : null;
-    this.terminalView.setSidePanel(this.activePanel);
+  private togglePanel(panel: SidePanelKey, forceValue?: boolean): void {
+    const next = typeof forceValue === "boolean" ? forceValue : !this.panelToggles[panel];
+    this.panelToggles = {
+      ...this.panelToggles,
+      [panel]: next,
+    };
+    this.terminalView.setPanelToggles(this.panelToggles);
     this.syncTopBarState();
-    if (this.activeView === "terminal") {
+
+    if (this.activeView === "terminal" && this.terminalView.hasActiveSshSession()) {
       this.terminalView.focusActiveTerminal();
     }
   }
@@ -339,25 +366,67 @@ class AppController {
     this.navTerminalBadge.textContent = String(tabCount);
 
     const hasActiveSsh = this.terminalView.hasActiveSshSession();
-    if (!hasActiveSsh) {
-      this.activePanel = null;
-    }
 
-    const panelLabels: Record<Exclude<SidePanelType, null>, string> = {
+    const panelLabels: Record<SidePanelKey, string> = {
       ai: "Chat IA",
       files: "Arquivos",
       macros: "Macros",
     };
 
-    (Object.keys(this.panelButtons) as Array<Exclude<SidePanelType, null>>).forEach((key) => {
+    (Object.keys(this.panelButtons) as SidePanelKey[]).forEach((key) => {
       const btn = this.panelButtons[key];
-      const isOpen = hasActiveSsh && this.activeView === "terminal" && this.activePanel === key;
-      btn.disabled = !hasActiveSsh;
-      btn.classList.toggle("is-active", isOpen);
-      btn.setAttribute("aria-pressed", isOpen ? "true" : "false");
-      btn.title = hasActiveSsh
-        ? `Alternar painel ${panelLabels[key]}`
-        : `${panelLabels[key]} disponivel quando houver sessao SSH ativa`;
+      const toggledOn = this.panelToggles[key];
+      btn.disabled = false;
+      btn.classList.toggle("is-active", toggledOn);
+      btn.setAttribute("aria-pressed", toggledOn ? "true" : "false");
+      btn.title =
+        this.activeView === "terminal" && hasActiveSsh
+          ? toggledOn
+            ? `Ocultar painel ${panelLabels[key]}`
+            : `Exibir painel ${panelLabels[key]}`
+          : toggledOn
+            ? `${panelLabels[key]} ativado (sera exibido no Terminal com sessao SSH ativa)`
+            : `Ativar ${panelLabels[key]} (exibido no Terminal com sessao SSH ativa)`;
+    });
+  }
+
+  private async refreshHostsStatus(hostIds?: string[]): Promise<void> {
+    if (this.hosts.length === 0) return;
+
+    const probeId = ++this.statusProbeCounter;
+    this.hostsView.setCheckingStatus(true, hostIds);
+
+    try {
+      const results = await checkHostsStatus(hostIds, 1500);
+      if (probeId !== this.statusProbeCounter && !hostIds) {
+        return;
+      }
+      const next = new Map<string, HostProbeState>();
+      for (const item of results) {
+        next.set(item.hostId, {
+          state: item.online ? "online" : "offline",
+          latencyMs: item.latencyMs,
+          error: item.error,
+        });
+      }
+      this.hostsView.setHostStatuses(next);
+    } catch (err) {
+      showToast(typeof err === "string" ? err : String(err), "error");
+    } finally {
+      if (probeId === this.statusProbeCounter) {
+        this.hostsView.setCheckingStatus(false);
+      }
+    }
+  }
+
+  private openMultiExec(): void {
+    if (this.hosts.length === 0) {
+      showToast("Cadastre ao menos um host para usar Execucao em Massa.", "info");
+      return;
+    }
+    openMultiExecModal({
+      hosts: this.hosts,
+      statuses: this.hostsView.getStatusSnapshot(),
     });
   }
 
@@ -369,6 +438,7 @@ class AppController {
         this.hosts.push(saved);
         this.hostsView.setHosts(this.hosts);
         showToast(`Host "${saved.name}" adicionado.`, "success");
+        void this.refreshHostsStatus([saved.id]);
       },
     });
   }
@@ -388,6 +458,7 @@ class AppController {
         this.hostsView.setHosts(this.hosts);
         this.terminalView.syncUpdatedHost(saved);
         showToast(`Host "${saved.name}" atualizado.`, "success");
+        void this.refreshHostsStatus([saved.id]);
       },
     });
   }
@@ -409,6 +480,29 @@ class AppController {
       this.hosts = this.hosts.filter((h) => h.id !== host.id);
       this.hostsView.setHosts(this.hosts);
       showToast(`Host "${host.name}" removido.`, "info");
+    } catch (err) {
+      showToast(typeof err === "string" ? err : String(err), "error");
+    }
+  }
+
+  private async handleSaveMacro(input: MacroInput): Promise<void> {
+    const saved = await saveMacro(input);
+    const idx = this.macros.findIndex((m) => m.id === saved.id);
+    if (idx >= 0) {
+      this.macros[idx] = saved;
+    } else {
+      this.macros.push(saved);
+    }
+    this.terminalView.setMacros(this.macros);
+    showToast(`Macro "${saved.title}" salva.`, "success");
+  }
+
+  private async handleDeleteMacro(macro: MacroItem): Promise<void> {
+    try {
+      await deleteMacro(macro.id);
+      this.macros = this.macros.filter((m) => m.id !== macro.id);
+      this.terminalView.setMacros(this.macros);
+      showToast(`Macro "${macro.title}" excluida.`, "info");
     } catch (err) {
       showToast(typeof err === "string" ? err : String(err), "error");
     }
