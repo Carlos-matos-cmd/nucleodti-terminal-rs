@@ -1,9 +1,11 @@
 import {
   exportBackup,
+  getDefaultAiSystemPrompt,
   importBackup,
   openConfigDir,
   pickBackupExportPath,
   pickBackupImportPath,
+  previewAiSystemPrompt,
   previewBackup,
 } from "../api";
 import { icons } from "../icons";
@@ -15,18 +17,20 @@ import type {
   AppSettings,
   BackupPreview,
   CursorStyle,
+  PromptHostContext,
 } from "../types";
 import { escapeHtml, notifyModalClosed, showToast } from "./modal";
+
+export type ConfigTab = "terminal" | "ai" | "prompt" | "backup";
 
 export interface ConfigModalOptions {
   settings: AppSettings;
   appInfo: AppInfo;
-  initialTab?: "terminal" | "ai" | "backup";
+  activeHostContext?: PromptHostContext | null;
+  initialTab?: ConfigTab;
   onSave: (settings: AppSettings) => Promise<void>;
   onDataImported: () => Promise<void>;
 }
-
-type ConfigTab = "terminal" | "ai" | "backup";
 
 function maskApiKey(key: string): string {
   const clean = key.trim();
@@ -36,7 +40,10 @@ function maskApiKey(key: string): string {
   return `${clean.slice(0, 6)}••••••••${clean.slice(-4)}`;
 }
 
-function chooseImportModeDialog(preview: BackupPreview, filePath: string): Promise<"merge" | "replace" | null> {
+function chooseImportModeDialog(
+  preview: BackupPreview,
+  filePath: string,
+): Promise<"merge" | "replace" | null> {
   return new Promise((resolve) => {
     const backdrop = document.createElement("div");
     backdrop.className = "modal-backdrop";
@@ -119,12 +126,21 @@ function chooseImportModeDialog(preview: BackupPreview, filePath: string): Promi
 }
 
 export function openConfigModal(options: ConfigModalOptions): void {
-  const { settings, appInfo, initialTab = "terminal", onSave, onDataImported } = options;
+  const {
+    settings,
+    appInfo,
+    activeHostContext = null,
+    initialTab = "terminal",
+    onSave,
+    onDataImported,
+  } = options;
+
   let activeTab: ConfigTab = initialTab;
   let saving = false;
   let backupBusy = false;
+  let previewDebounce: number | null = null;
+  let previewRequestSeq = 0;
 
-  // Working draft of AI settings so user can switch providers, add/remove/activate keys before hitting Save
   let activeProvider: AiProviderId = settings.ai.provider === "gemini" ? "gemini" : "openrouter";
   const providerDrafts: Record<AiProviderId, AiProviderConfig> = {
     openrouter: {
@@ -139,6 +155,10 @@ export function openConfigModal(options: ConfigModalOptions): void {
     },
   };
   const revealedKeys = new Set<string>();
+
+  const previewSourceLabel = activeHostContext
+    ? `Host ativo: ${activeHostContext.hostName} (${activeHostContext.osType})`
+    : "Host de exemplo (nenhuma sessao SSH ativa)";
 
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
@@ -162,7 +182,11 @@ export function openConfigModal(options: ConfigModalOptions): void {
         </button>
         <button type="button" class="modal-tab ${activeTab === "ai" ? "is-active" : ""}" data-config-tab="ai">
           <span class="modal-tab__icon">${icons.ai}</span>
-          <span>Inteligencia Artificial</span>
+          <span>IA</span>
+        </button>
+        <button type="button" class="modal-tab ${activeTab === "prompt" ? "is-active" : ""}" data-config-tab="prompt">
+          <span class="modal-tab__icon">${icons.shield}</span>
+          <span>Prompt e Seguranca</span>
         </button>
         <button type="button" class="modal-tab ${activeTab === "backup" ? "is-active" : ""}" data-config-tab="backup">
           <span class="modal-tab__icon">${icons.backup}</span>
@@ -231,7 +255,7 @@ export function openConfigModal(options: ConfigModalOptions): void {
           </div>
         </div>
 
-        <!-- TAB 2: INTELIGENCIA ARTIFICIAL -->
+        <!-- TAB 2: IA (PROVEDORES E CHAVES) -->
         <div class="config-pane" data-pane="ai" ${activeTab === "ai" ? "" : "hidden"}>
           <div class="form-grid">
             <div class="form-field form-field--full">
@@ -306,14 +330,81 @@ export function openConfigModal(options: ConfigModalOptions): void {
           </div>
         </div>
 
-        <!-- TAB 3: BACKUP -->
+        <!-- TAB 3: PROMPT E SEGURANCA -->
+        <div class="config-pane" data-pane="prompt" ${activeTab === "prompt" ? "" : "hidden"}>
+          <div class="prompt-settings-stack">
+            <div class="settings-block">
+              <div class="form-label-row">
+                <label class="form-label" for="cfg-ai-system-prompt">System Prompt</label>
+                <button type="button" class="btn btn--xs btn--subtle" id="btn-restore-default-prompt">
+                  <span class="btn__icon">${icons.refresh}</span>
+                  <span>Restaurar Padrao</span>
+                </button>
+              </div>
+              <textarea
+                id="cfg-ai-system-prompt"
+                class="input textarea prompt-textarea"
+                rows="7"
+                placeholder="Instrucoes base enviadas para a IA..."
+              >${escapeHtml(settings.ai.systemPrompt || "")}</textarea>
+              <p class="form-hint">
+                Os dados do host conectado (Nome, IP/Porta, Sistema/OS, Pasta/Grupo e Tags) e a politica de execucao sao injetados automaticamente a cada conversa.
+              </p>
+            </div>
+
+            <div class="settings-block">
+              <div class="prompt-preview-header">
+                <label class="checkbox-row checkbox-row--strong" for="cfg-toggle-prompt-preview">
+                  <input id="cfg-toggle-prompt-preview" type="checkbox" />
+                  <span>Preview do Prompt Completo</span>
+                </label>
+                <span class="badge badge--os badge--compact" title="${escapeHtml(previewSourceLabel)}">${escapeHtml(previewSourceLabel)}</span>
+              </div>
+
+              <div class="prompt-preview-collapse" id="prompt-preview-wrap" hidden>
+                <pre class="prompt-preview-box" id="prompt-preview-content">Carregando preview...</pre>
+              </div>
+            </div>
+
+            <div class="settings-block">
+              <h3 class="settings-block__title">Seguranca de Comandos</h3>
+              <div class="security-checks">
+                <label class="checkbox-row" for="cfg-require-destructive">
+                  <input
+                    id="cfg-require-destructive"
+                    type="checkbox"
+                    ${settings.ai.requireDestructiveConfirmation !== false ? "checked" : ""}
+                  />
+                  <span>Exigir confirmacao explicita para comandos criticos/destrutivos</span>
+                </label>
+                <p class="form-hint security-check-hint">
+                  Pausa a execucao e abre o alerta vermelho para padroes como <code>rm -rf</code>, <code>mkfs</code>, <code>dd if=</code>, <code>reboot</code>, <code>iptables -F</code>, <code>reset-configuration</code> e <code>execute factoryreset</code>.
+                </p>
+
+                <label class="checkbox-row" for="cfg-default-readonly" style="margin-top: 6px;">
+                  <input
+                    id="cfg-default-readonly"
+                    type="checkbox"
+                    ${settings.ai.defaultReadOnlyMode ? "checked" : ""}
+                  />
+                  <span>Iniciar Chat IA em Modo Somente Leitura por padrao</span>
+                </label>
+                <p class="form-hint security-check-hint">
+                  Aplicado ao iniciar o aplicativo e ao abrir novas conversas no Chat IA (pode ser alternado livremente na barra do chat).
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: BACKUP -->
         <div class="config-pane" data-pane="backup" ${activeTab === "backup" ? "" : "hidden"}>
           <div class="backup-stack">
             <div class="backup-card">
               <div class="backup-card__info">
                 <h3 class="backup-card__title">Exportar Dados (.json)</h3>
                 <p class="backup-card__desc">
-                  Salva todos os hosts, macros e configuracoes (incluindo provedores de IA) em um arquivo JSON limpo e versionado.
+                  Salva todos os hosts, macros e configuracoes (incluindo provedores de IA e System Prompt) em um arquivo JSON limpo e versionado.
                 </p>
               </div>
               <button type="button" class="btn btn--primary" id="btn-backup-export">
@@ -370,6 +461,14 @@ export function openConfigModal(options: ConfigModalOptions): void {
   const modelInput = backdrop.querySelector<HTMLInputElement>("#cfg-ai-model")!;
   const fallbackHintEl = backdrop.querySelector<HTMLElement>("#ai-fallback-hint")!;
 
+  const promptTextarea = backdrop.querySelector<HTMLTextAreaElement>("#cfg-ai-system-prompt")!;
+  const restorePromptBtn = backdrop.querySelector<HTMLButtonElement>("#btn-restore-default-prompt")!;
+  const previewToggle = backdrop.querySelector<HTMLInputElement>("#cfg-toggle-prompt-preview")!;
+  const previewWrap = backdrop.querySelector<HTMLElement>("#prompt-preview-wrap")!;
+  const previewContent = backdrop.querySelector<HTMLElement>("#prompt-preview-content")!;
+  const requireDestructiveCheckbox = backdrop.querySelector<HTMLInputElement>("#cfg-require-destructive")!;
+  const defaultReadOnlyCheckbox = backdrop.querySelector<HTMLInputElement>("#cfg-default-readonly")!;
+
   const exportBtn = backdrop.querySelector<HTMLButtonElement>("#btn-backup-export")!;
   const importBtn = backdrop.querySelector<HTMLButtonElement>("#btn-backup-import")!;
   const openDirBtn = backdrop.querySelector<HTMLButtonElement>("#btn-open-data-dir")!;
@@ -382,6 +481,37 @@ export function openConfigModal(options: ConfigModalOptions): void {
     backdrop.querySelectorAll<HTMLElement>("[data-pane]").forEach((pane) => {
       pane.hidden = pane.dataset.pane !== tab;
     });
+  };
+
+  const refreshPromptPreview = async () => {
+    if (!previewToggle.checked) return;
+    const seq = ++previewRequestSeq;
+    try {
+      const composed = await previewAiSystemPrompt({
+        systemPrompt: promptTextarea.value,
+        readOnly: defaultReadOnlyCheckbox.checked,
+        requireDestructiveConfirmation: requireDestructiveCheckbox.checked,
+        host: activeHostContext,
+      });
+      if (seq === previewRequestSeq) {
+        previewContent.textContent = composed;
+      }
+    } catch (err) {
+      if (seq === previewRequestSeq) {
+        previewContent.textContent = `Falha ao gerar preview: ${String(err)}`;
+      }
+    }
+  };
+
+  const schedulePreviewRefresh = () => {
+    if (!previewToggle.checked) return;
+    if (previewDebounce !== null) {
+      window.clearTimeout(previewDebounce);
+    }
+    previewDebounce = window.setTimeout(() => {
+      previewDebounce = null;
+      void refreshPromptPreview();
+    }, 140);
   };
 
   const renderAiProviderSection = () => {
@@ -479,6 +609,9 @@ export function openConfigModal(options: ConfigModalOptions): void {
   };
 
   const closeModal = () => {
+    if (previewDebounce !== null) {
+      window.clearTimeout(previewDebounce);
+    }
     window.removeEventListener("keydown", onKeyDown, true);
     backdrop.remove();
     notifyModalClosed();
@@ -498,8 +631,8 @@ export function openConfigModal(options: ConfigModalOptions): void {
   });
 
   providerSelect.addEventListener("change", () => {
-    // Save current model input into outgoing provider draft before switching
-    providerDrafts[activeProvider].model = modelInput.value.trim() || providerDrafts[activeProvider].model;
+    providerDrafts[activeProvider].model =
+      modelInput.value.trim() || providerDrafts[activeProvider].model;
     activeProvider = providerSelect.value === "gemini" ? "gemini" : "openrouter";
     renderAiProviderSection();
   });
@@ -560,6 +693,30 @@ export function openConfigModal(options: ConfigModalOptions): void {
       showToast(`Chave #${idx + 1} ativada.`, "info");
     }
   });
+
+  restorePromptBtn.addEventListener("click", async () => {
+    try {
+      const def = await getDefaultAiSystemPrompt();
+      promptTextarea.value = def;
+      showToast("System Prompt padrao restaurado.", "info");
+      if (previewToggle.checked) {
+        void refreshPromptPreview();
+      }
+    } catch (err) {
+      showToast(typeof err === "string" ? err : String(err), "error");
+    }
+  });
+
+  previewToggle.addEventListener("change", () => {
+    previewWrap.hidden = !previewToggle.checked;
+    if (previewToggle.checked) {
+      void refreshPromptPreview();
+    }
+  });
+
+  promptTextarea.addEventListener("input", () => schedulePreviewRefresh());
+  requireDestructiveCheckbox.addEventListener("change", () => void refreshPromptPreview());
+  defaultReadOnlyCheckbox.addEventListener("change", () => void refreshPromptPreview());
 
   exportBtn.addEventListener("click", async () => {
     if (backupBusy) return;
@@ -631,7 +788,6 @@ export function openConfigModal(options: ConfigModalOptions): void {
     event.preventDefault();
     if (saving) return;
 
-    // Commit any typed but unclicked API key cleanly
     if (newKeyInput.value.trim()) {
       addKeyFromInput();
     }
@@ -664,6 +820,9 @@ export function openConfigModal(options: ConfigModalOptions): void {
       ? "bottom"
       : "right") as AiChatPosition;
     const autoFallback = form.querySelector<HTMLInputElement>("#cfg-ai-fallback")!.checked;
+    const systemPrompt = promptTextarea.value;
+    const requireDestructiveConfirmation = requireDestructiveCheckbox.checked;
+    const defaultReadOnlyMode = defaultReadOnlyCheckbox.checked;
 
     saving = true;
     saveBtn.disabled = true;
@@ -692,6 +851,9 @@ export function openConfigModal(options: ConfigModalOptions): void {
           maxIterations,
           chatPosition,
           autoFallback,
+          systemPrompt,
+          requireDestructiveConfirmation,
+          defaultReadOnlyMode,
         },
       });
       closeModal();

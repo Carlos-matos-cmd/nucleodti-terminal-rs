@@ -8,7 +8,9 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
-use crate::models::{AiChatEvent, AiChatRequest, AiSettings};
+use crate::models::{
+    AiChatEvent, AiChatRequest, AiSettings, PromptHostContext, DEFAULT_AI_SYSTEM_PROMPT,
+};
 use crate::ssh::SshManager;
 use crate::storage::Storage;
 
@@ -100,7 +102,21 @@ impl AiManager {
             .build()
             .map_err(|e| format!("Falha ao inicializar cliente HTTP da IA: {}", e))?;
 
-        let system_prompt = build_system_prompt(&req);
+        let host_ctx = PromptHostContext {
+            host_name: req.host_name.clone(),
+            os_type: req.os_type.clone(),
+            username: req.username.clone(),
+            address: req.address.clone(),
+            port: req.port,
+            group: req.group.clone(),
+            tags: req.tags.clone(),
+        };
+        let system_prompt = compose_full_system_prompt(
+            &settings.ai.system_prompt,
+            &host_ctx,
+            req.read_only,
+            settings.ai.require_destructive_confirmation,
+        );
         let mut conversation: Vec<Value> = Vec::with_capacity(req.messages.len() + 2);
         conversation.push(json!({
             "role": "system",
@@ -214,42 +230,44 @@ impl AiManager {
                                 continue;
                             }
 
-                            if let Some(matched) = detect_critical_command(&command) {
-                                let approved = self
-                                    .request_user_approval(&app, &req, &command, &reason, matched)
-                                    .await;
+                            if settings.ai.require_destructive_confirmation {
+                                if let Some(matched) = detect_critical_command(&command) {
+                                    let approved = self
+                                        .request_user_approval(&app, &req, &command, &reason, matched)
+                                        .await;
 
-                                if !approved {
-                                    emit_event(
-                                        &app,
-                                        AiChatEvent {
-                                            request_id: req.request_id.clone(),
-                                            session_id: req.session_id.clone(),
-                                            kind: "tool_blocked".to_string(),
-                                            message: Some(format!(
-                                                "Comando bloqueado pela trava de seguranca ({}).",
+                                    if !approved {
+                                        emit_event(
+                                            &app,
+                                            AiChatEvent {
+                                                request_id: req.request_id.clone(),
+                                                session_id: req.session_id.clone(),
+                                                kind: "tool_blocked".to_string(),
+                                                message: Some(format!(
+                                                    "Comando bloqueado pela trava de seguranca ({}).",
+                                                    matched
+                                                )),
+                                                command: Some(command.clone()),
+                                                reason: Some(reason.clone()),
+                                                output: None,
+                                                exit_code: None,
+                                                approval_id: None,
+                                                matched_pattern: Some(matched.to_string()),
+                                                provider: None,
+                                                model: None,
+                                                active_key_index: None,
+                                            },
+                                        );
+                                        conversation.push(json!({
+                                            "role": "tool",
+                                            "tool_call_id": tool_call.id,
+                                            "content": format!(
+                                                "Execucao bloqueada pelo usuario pela trava de seguranca (padrao critico: {}). Nao tente executar este comando novamente sem solicitacao explicita.",
                                                 matched
-                                            )),
-                                            command: Some(command.clone()),
-                                            reason: Some(reason.clone()),
-                                            output: None,
-                                            exit_code: None,
-                                            approval_id: None,
-                                            matched_pattern: Some(matched.to_string()),
-                                            provider: None,
-                                            model: None,
-                                            active_key_index: None,
-                                        },
-                                    );
-                                    conversation.push(json!({
-                                        "role": "tool",
-                                        "tool_call_id": tool_call.id,
-                                        "content": format!(
-                                            "Execucao bloqueada pelo usuario pela trava de seguranca (padrao critico: {}). Nao tente executar este comando novamente sem solicitacao explicita.",
-                                            matched
-                                        ),
-                                    }));
-                                    continue;
+                                            ),
+                                        }));
+                                        continue;
+                                    }
                                 }
                             }
 
@@ -828,8 +846,38 @@ fn ssh_tool_definition() -> Value {
     ])
 }
 
-pub fn build_system_prompt(req: &AiChatRequest) -> String {
-    let os_guidance = match req.os_type.as_str() {
+pub fn example_host_context() -> PromptHostContext {
+    PromptHostContext {
+        host_name: "SRV-Exemplo-01".to_string(),
+        os_type: "Linux".to_string(),
+        username: "admin".to_string(),
+        address: "192.168.10.25".to_string(),
+        port: 22,
+        group: "Producao".to_string(),
+        tags: vec!["web".to_string(), "prod".to_string()],
+    }
+}
+
+/// Canonical system prompt composer shared between real AI API calls and the live Settings preview.
+pub fn compose_full_system_prompt(
+    base_prompt: &str,
+    ctx: &PromptHostContext,
+    read_only: bool,
+    require_destructive_confirmation: bool,
+) -> String {
+    let base = if base_prompt.trim().is_empty() {
+        DEFAULT_AI_SYSTEM_PROMPT
+    } else {
+        base_prompt.trim()
+    };
+
+    let os_name = if ctx.os_type.trim().is_empty() {
+        "Auto / Generico"
+    } else {
+        ctx.os_type.trim()
+    };
+
+    let os_guidance = match os_name {
         "MikroTik RouterOS" => {
             "Use EXCLUSIVAMENTE a sintaxe CLI do MikroTik RouterOS (ex: `/system resource print`, `/ip address print`, `/interface print`, `/ip route print`). Nunca use comandos bash/Linux."
         }
@@ -853,25 +901,51 @@ pub fn build_system_prompt(req: &AiChatRequest) -> String {
         }
     };
 
-    let mode_guidance = if req.read_only {
-        "MODO SOMENTE LEITURA ATIVO: Voce NAO pode executar comandos no servidor. Apenas explique a solucao e sugira os comandos exatos em blocos de codigo markdown para o usuario revisar e copiar."
+    let group_label = if ctx.group.trim().is_empty() {
+        "Geral"
     } else {
-        "Voce pode usar a ferramenta `run_ssh_command` para coletar diagnosticos e executar acoes solicitadas pelo usuario na sessao SSH ativa. Prefira comandos objetivos de leitura primeiro; evite comandos destrutivos sem pedido explicito."
+        ctx.group.trim()
+    };
+
+    let tags_label = if ctx.tags.is_empty() {
+        "Nenhuma".to_string()
+    } else {
+        ctx.tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("#{}", t))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mode_guidance = if read_only {
+        "MODO SOMENTE LEITURA ATIVO: Voce NAO pode executar comandos na sessao SSH. Apenas explique o diagnostico e sugira os comandos exatos em blocos de codigo markdown para o usuario revisar e copiar."
+    } else if require_destructive_confirmation {
+        "Voce pode usar a ferramenta `run_ssh_command` para coletar diagnosticos e executar acoes solicitadas na sessao SSH ativa. Comandos criticos/destrutivos exigem confirmacao explicita do operador antes de rodar."
+    } else {
+        "Voce pode usar a ferramenta `run_ssh_command` para coletar diagnosticos e executar acoes solicitadas na sessao SSH ativa. Prefira comandos objetivos de leitura primeiro e evite acoes destrutivas sem pedido explicito."
     };
 
     format!(
-        "Voce e o assistente tecnico integrado do NucleoDTI Terminal. Responda de forma clara, objetiva e em portugues do Brasil.\n\
-         Contexto da sessao SSH ativa:\n\
+        "{base}\n\n\
+         === Contexto do Host Conectado (injetado automaticamente) ===\n\
          - Host: {host}\n\
-         - Endpoint: {user}@{addr}:{port}\n\
-         - Sistema / os_type: {os}\n\
-         Diretrizes de sintaxe para {os}: {os_guidance}\n\
-         Politica de execucao: {mode_guidance}",
-        host = req.host_name,
-        user = req.username,
-        addr = req.address,
-        port = req.port,
-        os = req.os_type,
+         - Endereco: {user}@{addr}:{port}\n\
+         - Sistema / OS: {os}\n\
+         - Pasta / Grupo: {group}\n\
+         - Tags: {tags}\n\n\
+         === Diretrizes do Equipamento e Politica de Execucao ===\n\
+         - Sintaxe ({os}): {os_guidance}\n\
+         - Politica: {mode_guidance}",
+        base = base,
+        host = ctx.host_name,
+        user = ctx.username,
+        addr = ctx.address,
+        port = ctx.port,
+        os = os_name,
+        group = group_label,
+        tags = tags_label,
         os_guidance = os_guidance,
         mode_guidance = mode_guidance
     )
@@ -1194,6 +1268,7 @@ mod tests {
             max_iterations: 6,
             chat_position: "right".to_string(),
             auto_fallback: true,
+            ..AiSettings::default()
         };
 
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
@@ -1265,6 +1340,7 @@ mod tests {
             max_iterations: 6,
             chat_position: "right".to_string(),
             auto_fallback: true,
+            ..AiSettings::default()
         };
 
         let result = call_with_failover_and_fallback(&settings, |prov, key, model| async move {
@@ -1310,6 +1386,7 @@ mod tests {
             max_iterations: 6,
             chat_position: "right".to_string(),
             auto_fallback: false,
+            ..AiSettings::default()
         };
 
         let err = call_with_failover_and_fallback(&settings, |prov, _key, _model| async move {
@@ -1376,5 +1453,32 @@ mod tests {
                 cmd
             );
         }
+    }
+
+    #[test]
+    fn unified_prompt_composer_includes_custom_prompt_and_host_context() {
+        let ctx = PromptHostContext {
+            host_name: "Core-Borda-SP".to_string(),
+            os_type: "MikroTik RouterOS".to_string(),
+            username: "admin".to_string(),
+            address: "10.20.0.1".to_string(),
+            port: 2222,
+            group: "Backbone".to_string(),
+            tags: vec!["bgp".to_string(), "core".to_string()],
+        };
+
+        let custom = compose_full_system_prompt("Regra customizada NOC.", &ctx, false, true);
+        assert!(custom.contains("Regra customizada NOC."));
+        assert!(custom.contains("Core-Borda-SP"));
+        assert!(custom.contains("admin@10.20.0.1:2222"));
+        assert!(custom.contains("MikroTik RouterOS"));
+        assert!(custom.contains("Backbone"));
+        assert!(custom.contains("#bgp, #core"));
+        assert!(custom.contains("RouterOS"));
+        assert!(custom.contains("confirmacao explicita"));
+
+        let fallback_ro = compose_full_system_prompt("   ", &ctx, true, false);
+        assert!(fallback_ro.contains(DEFAULT_AI_SYSTEM_PROMPT));
+        assert!(fallback_ro.contains("MODO SOMENTE LEITURA ATIVO"));
     }
 }

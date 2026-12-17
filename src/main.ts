@@ -36,7 +36,7 @@ import type {
   UpdateInfo,
 } from "./types";
 import { openAboutModal } from "./ui/aboutModal";
-import { openConfigModal } from "./ui/configModal";
+import { openConfigModal, type ConfigTab } from "./ui/configModal";
 import { openHostModal } from "./ui/hostModal";
 import { HostsView } from "./ui/hostsView";
 import { confirmDialog, escapeHtml, setModalClosedCallback, showToast } from "./ui/modal";
@@ -65,6 +65,9 @@ const DEFAULT_SETTINGS: AppSettings = {
     maxIterations: 6,
     chatPosition: "right",
     autoFallback: true,
+    systemPrompt: "",
+    requireDestructiveConfirmation: true,
+    defaultReadOnlyMode: false,
   },
 };
 
@@ -366,10 +369,11 @@ class AppController {
     });
   }
 
-  private openSettingsModal(initialTab: "terminal" | "ai" | "backup"): void {
+  private openSettingsModal(initialTab: ConfigTab): void {
     openConfigModal({
       settings: this.settings,
       appInfo: this.appInfo,
+      activeHostContext: this.terminalView.getActiveHostContext(),
       initialTab,
       onSave: async (updated) => {
         const saved = await saveSettings(updated);

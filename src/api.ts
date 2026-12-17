@@ -7,6 +7,7 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import type {
   AiChatEvent,
   AiChatRequest,
+  AiPromptPreviewRequest,
   AppInfo,
   AppSettings,
   BackupPreview,
@@ -241,6 +242,14 @@ export async function aiChatSend(request: AiChatRequest): Promise<void> {
 
 export async function aiResolveApproval(approvalId: string, approved: boolean): Promise<void> {
   return invoke<void>("ai_resolve_approval", { approvalId, approved });
+}
+
+export async function getDefaultAiSystemPrompt(): Promise<string> {
+  return invoke<string>("get_default_ai_system_prompt");
+}
+
+export async function previewAiSystemPrompt(request: AiPromptPreviewRequest): Promise<string> {
+  return invoke<string>("preview_ai_system_prompt", { request });
 }
 
 export async function onSshData(handler: (event: SshDataEvent) => void): Promise<UnlistenFn> {

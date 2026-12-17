@@ -219,6 +219,10 @@ impl Storage {
         current_settings.ai.max_iterations = incoming_clean.ai.max_iterations;
         current_settings.ai.chat_position = incoming_clean.ai.chat_position;
         current_settings.ai.auto_fallback = incoming_clean.ai.auto_fallback;
+        current_settings.ai.system_prompt = incoming_clean.ai.system_prompt;
+        current_settings.ai.require_destructive_confirmation =
+            incoming_clean.ai.require_destructive_confirmation;
+        current_settings.ai.default_read_only_mode = incoming_clean.ai.default_read_only_mode;
         current_settings.ai.openrouter.model = incoming_clean.ai.openrouter.model;
         current_settings.ai.gemini.model = incoming_clean.ai.gemini.model;
 
@@ -715,6 +719,65 @@ mod tests {
 
         let rotated = storage.update_provider_active_key("openrouter", 1).unwrap();
         assert_eq!(rotated.ai.openrouter.active_key_index, 1);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_settings_json_without_prompt_and_security_fields_loads_defaults() {
+        let (storage, dir) = temp_storage("legacy-settings");
+
+        // Simulates an existing settings.json saved before adding systemPrompt,
+        // requireDestructiveConfirmation, and defaultReadOnlyMode
+        let old_json = r#"{
+          "fontSize": 15,
+          "cursorStyle": "block",
+          "cursorBlink": false,
+          "scrollback": 8000,
+          "connectTimeoutSecs": 20,
+          "ai": {
+            "provider": "gemini",
+            "openrouter": {
+              "apiKeys": ["sk-or-legacy"],
+              "activeKeyIndex": 0,
+              "model": "openai/gpt-4o-mini"
+            },
+            "gemini": {
+              "apiKeys": ["AIza-legacy"],
+              "activeKeyIndex": 0,
+              "model": "gemini-2.5-flash"
+            },
+            "maxIterations": 8,
+            "chatPosition": "bottom",
+            "autoFallback": true
+          }
+        }"#;
+
+        fs::write(dir.join(SETTINGS_FILE), old_json).unwrap();
+
+        let loaded = storage.get_settings().unwrap();
+        assert_eq!(loaded.font_size, 15);
+        assert_eq!(loaded.cursor_style, "block");
+        assert_eq!(loaded.ai.provider, "gemini");
+        assert_eq!(loaded.ai.gemini.api_keys, vec!["AIza-legacy"]);
+        assert_eq!(loaded.ai.chat_position, "bottom");
+        assert_eq!(loaded.ai.system_prompt, crate::models::DEFAULT_AI_SYSTEM_PROMPT);
+        assert!(loaded.ai.require_destructive_confirmation);
+        assert!(!loaded.ai.default_read_only_mode);
+
+        // Also verify an even older settings.json with no "ai" object at all
+        let ancient_json = r#"{
+          "fontSize": 13,
+          "cursorStyle": "bar",
+          "cursorBlink": true,
+          "scrollback": 5000,
+          "connectTimeoutSecs": 15
+        }"#;
+        fs::write(dir.join(SETTINGS_FILE), ancient_json).unwrap();
+        let loaded_ancient = storage.get_settings().unwrap();
+        assert_eq!(loaded_ancient.ai.system_prompt, crate::models::DEFAULT_AI_SYSTEM_PROMPT);
+        assert!(loaded_ancient.ai.require_destructive_confirmation);
+        assert!(!loaded_ancient.ai.default_read_only_mode);
 
         let _ = fs::remove_dir_all(dir);
     }

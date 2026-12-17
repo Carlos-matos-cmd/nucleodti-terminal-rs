@@ -444,7 +444,12 @@ export class HostsView {
         const primaryAddr = host.addresses[0] || "sem-ip";
         const extraCount = Math.max(0, host.addresses.length - 1);
         const allAddrsTitle = host.addresses.join(", ");
+        const endpointText = `${host.username}@${primaryAddr}:${host.port}`;
+        const endpointTitle =
+          extraCount > 0 ? `${endpointText} (${allAddrsTitle})` : endpointText;
         const knockCount = host.portKnocking?.length || 0;
+        const groupLabel = host.group || "Geral";
+        const osLabel = host.os || "Auto / Generico";
 
         const tagsHtml =
           host.tags.length > 0
@@ -454,7 +459,7 @@ export class HostsView {
                     (tag) =>
                       `<button type="button" class="tag-chip ${
                         this.selectedTag === tag ? "is-active" : ""
-                      }" data-filter-tag="${escapeHtml(tag)}" title="Filtrar por tag ${escapeHtml(tag)}">#${escapeHtml(tag)}</button>`,
+                      }" data-filter-tag="${escapeHtml(tag)}" title="Filtrar por tag #${escapeHtml(tag)}"><span class="tag-chip__text">#${escapeHtml(tag)}</span></button>`,
                   )
                   .join("")}
               </div>`
@@ -473,11 +478,11 @@ export class HostsView {
               <div class="host-card__identity">
                 <h3 class="host-card__name" title="${escapeHtml(host.name)}">${escapeHtml(host.name)}</h3>
                 <div class="host-card__badges">
-                  <span class="badge badge--group" title="Grupo">${icons.folder}<span>${escapeHtml(host.group || "Geral")}</span></span>
-                  <span class="badge badge--os" title="Sistema / OS">${escapeHtml(host.os || "Auto / Generico")}</span>
+                  <span class="badge badge--group" title="Grupo: ${escapeHtml(groupLabel)}">${icons.folder}<span class="badge__text">${escapeHtml(groupLabel)}</span></span>
+                  <span class="badge badge--os" title="Sistema / OS: ${escapeHtml(osLabel)}"><span class="badge__text">${escapeHtml(osLabel)}</span></span>
                   ${
                     knockCount > 0
-                      ? `<span class="badge badge--knock" title="Port Knocking ativo (${knockCount} portas)">${icons.shield}<span>Knock (${knockCount})</span></span>`
+                      ? `<span class="badge badge--knock" title="Port Knocking ativo (${knockCount} portas)">${icons.shield}<span class="badge__text">Knock (${knockCount})</span></span>`
                       : ""
                   }
                 </div>
@@ -492,25 +497,27 @@ export class HostsView {
               </div>
             </div>
 
-            <div class="host-card__endpoint" title="${escapeHtml(allAddrsTitle)}">
-              <code class="endpoint-code">${escapeHtml(host.username)}@${escapeHtml(primaryAddr)}:${host.port}</code>
-              ${
-                extraCount > 0
-                  ? `<span class="badge badge--ips" title="${escapeHtml(allAddrsTitle)}">+${extraCount} IP${
-                      extraCount > 1 ? "s" : ""
-                    }</span>`
-                  : ""
-              }
-            </div>
-
             ${tagsHtml}
 
-            <div class="host-card__footer">
-              ${this.renderStatusIndicator(host.id)}
-              <span class="host-card__connect-hint">
-                <span>Conectar</span>
-                ${icons.connect}
-              </span>
+            <div class="host-card__bottom">
+              <div class="host-card__endpoint" title="${escapeHtml(endpointTitle)}">
+                <code class="endpoint-code">${escapeHtml(endpointText)}</code>
+                ${
+                  extraCount > 0
+                    ? `<span class="badge badge--ips" title="${escapeHtml(allAddrsTitle)}">+${extraCount} IP${
+                        extraCount > 1 ? "s" : ""
+                      }</span>`
+                    : ""
+                }
+              </div>
+
+              <div class="host-card__footer">
+                ${this.renderStatusIndicator(host.id)}
+                <span class="host-card__connect-hint">
+                  <span>Conectar</span>
+                  ${icons.connect}
+                </span>
+              </div>
             </div>
           </article>
         `;

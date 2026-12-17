@@ -18,6 +18,7 @@ import type {
   MacroInput,
   MacroItem,
   PanelTogglesState,
+  PromptHostContext,
   SidePanelKey,
   SshDataEvent,
   SshSessionStatus,
@@ -252,6 +253,20 @@ export class TerminalView {
   public hasActiveSshSession(): boolean {
     const active = this.getActiveTab();
     return Boolean(active && active.status === "connected");
+  }
+
+  public getActiveHostContext(): PromptHostContext | null {
+    const active = this.getActiveTab();
+    if (!active || active.status !== "connected") return null;
+    return {
+      hostName: active.host.name,
+      osType: active.host.os || "Auto / Generico",
+      username: active.host.username,
+      address: active.connectedAddress || active.host.addresses[0] || "",
+      port: active.host.port,
+      group: active.host.group || "Geral",
+      tags: [...(active.host.tags || [])],
+    };
   }
 
   public setVisible(isVisible: boolean): void {

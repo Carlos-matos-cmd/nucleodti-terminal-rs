@@ -3,8 +3,6 @@ import { icons } from "../icons";
 import type { AiChatEvent, AiHistoryMessage, AiSettings, Host } from "../types";
 import { escapeHtml, notifyModalClosed, showToast } from "./modal";
 
-const READ_ONLY_KEY = "nucleodti:ai:readOnly";
-
 type ChatFeedItem =
   | { kind: "user"; content: string }
   | { kind: "assistant"; content: string; meta?: string }
@@ -24,6 +22,8 @@ interface SessionChatState {
   history: AiHistoryMessage[];
   busy: boolean;
   activeRequestId: string | null;
+  readOnly: boolean;
+  userToggledReadOnly: boolean;
 }
 
 export interface AiChatPanelCallbacks {
@@ -182,7 +182,6 @@ export class AiChatPanel {
   private currentHost: Host | null = null;
   private currentAddr = "";
   private visible = false;
-  private readOnly = false;
 
   private headerSubtitleEl!: HTMLElement;
   private osBadgeEl!: HTMLElement;
@@ -196,12 +195,6 @@ export class AiChatPanel {
     this.aiSettings = aiSettings;
     this.callbacks = callbacks;
 
-    try {
-      this.readOnly = localStorage.getItem(READ_ONLY_KEY) === "true";
-    } catch {
-      this.readOnly = false;
-    }
-
     this.rootEl = document.createElement("div");
     this.rootEl.className = "ai-chat-root";
     this.mount();
@@ -209,6 +202,14 @@ export class AiChatPanel {
 
   public getElement(): HTMLElement {
     return this.rootEl;
+  }
+
+  private getCurrentReadOnly(): boolean {
+    if (this.currentSessionId) {
+      const state = this.states.get(this.currentSessionId);
+      if (state) return state.readOnly;
+    }
+    return Boolean(this.aiSettings.defaultReadOnlyMode);
   }
 
   private mount(): void {
@@ -222,7 +223,7 @@ export class AiChatPanel {
           </div>
         </div>
         <div class="side-panel__header-actions">
-          <button type="button" class="icon-btn icon-btn--xs" id="btn-ai-config" title="Configurar provedor e chaves de IA">${icons.key}</button>
+          <button type="button" class="icon-btn icon-btn--xs" id="btn-ai-config" title="Configurar provedor, prompt e chaves de IA">${icons.key}</button>
           <button type="button" class="icon-btn icon-btn--xs" id="btn-ai-clear" title="Limpar conversa desta aba">${icons.trash}</button>
           <button type="button" class="icon-btn" id="btn-ai-close" title="Ocultar Chat IA">${icons.close}</button>
         </div>
@@ -234,7 +235,7 @@ export class AiChatPanel {
           <button type="button" class="ai-provider-pill" id="ai-chat-provider" title="Clique para gerenciar chaves de IA"></button>
         </div>
         <label class="ai-readonly-toggle" title="Quando ativo, bloqueia qualquer execucao automatica na sessao SSH; apenas sugere comandos com botao de copiar">
-          <input type="checkbox" id="ai-readonly-checkbox" ${this.readOnly ? "checked" : ""} />
+          <input type="checkbox" id="ai-readonly-checkbox" ${this.aiSettings.defaultReadOnlyMode ? "checked" : ""} />
           <span class="ai-readonly-toggle__icon">${icons.lock}</span>
           <span>Modo Somente Leitura</span>
         </label>
@@ -281,17 +282,20 @@ export class AiChatPanel {
       if (state.busy) return;
       state.items = [];
       state.history = [];
+      state.readOnly = Boolean(this.aiSettings.defaultReadOnlyMode);
+      state.userToggledReadOnly = false;
+      this.syncHeader();
       this.renderMessages();
     });
 
     this.readOnlyInput.addEventListener("change", () => {
-      this.readOnly = this.readOnlyInput.checked;
-      try {
-        localStorage.setItem(READ_ONLY_KEY, String(this.readOnly));
-      } catch {
-        // Ignore storage restrictions
+      if (this.currentSessionId) {
+        const state = this.ensureState(this.currentSessionId);
+        state.readOnly = this.readOnlyInput.checked;
+        state.userToggledReadOnly = true;
       }
       this.syncHeader();
+      this.renderMessages();
     });
 
     this.composerInput.addEventListener("keydown", (event) => {
@@ -326,6 +330,12 @@ export class AiChatPanel {
 
   public setAiSettings(aiSettings: AiSettings): void {
     this.aiSettings = aiSettings;
+    const defaultRo = Boolean(aiSettings.defaultReadOnlyMode);
+    for (const state of this.states.values()) {
+      if (!state.userToggledReadOnly && state.items.length === 0) {
+        state.readOnly = defaultRo;
+      }
+    }
     this.syncHeader();
     if (this.visible) {
       this.renderMessages();
@@ -364,6 +374,8 @@ export class AiChatPanel {
         history: [],
         busy: false,
         activeRequestId: null,
+        readOnly: Boolean(this.aiSettings.defaultReadOnlyMode),
+        userToggledReadOnly: false,
       };
       this.states.set(sessionId, state);
     }
@@ -399,6 +411,8 @@ export class AiChatPanel {
       this.providerMetaEl.classList.remove("is-warning");
     }
 
+    this.readOnlyInput.checked = this.getCurrentReadOnly();
+
     const state = this.currentSessionId ? this.states.get(this.currentSessionId) : null;
     const isBusy = Boolean(state?.busy);
     this.sendBtn.disabled = isBusy;
@@ -414,7 +428,7 @@ export class AiChatPanel {
     if (!text) return;
 
     if (!this.hasAnyConfiguredKey()) {
-      showToast("Cadastre ao menos uma chave de API em Configuracoes > Inteligencia Artificial.", "info");
+      showToast("Cadastre ao menos uma chave de API em Configuracoes > IA.", "info");
       this.callbacks.onOpenAiConfig();
       return;
     }
@@ -442,11 +456,12 @@ export class AiChatPanel {
         username: host.username,
         address,
         port: host.port,
-        readOnly: this.readOnly,
+        group: host.group || "Geral",
+        tags: [...(host.tags || [])],
+        readOnly: state.readOnly,
         messages: [...state.history],
       });
     } catch {
-      // Errors are also delivered via ai-chat-event; ensure busy flag clears safely
       if (state.activeRequestId === requestId) {
         state.busy = false;
         state.activeRequestId = null;
@@ -544,7 +559,7 @@ export class AiChatPanel {
           <h4>Assistente pronto para ${escapeHtml(osName)}</h4>
           <p>
             ${
-              this.readOnly
+              state.readOnly
                 ? "Modo Somente Leitura ativo: a IA sugerira comandos com botao de copiar sem executar nada automaticamente."
                 : "Peca diagnosticos ou comandos. A IA usa a sintaxe exata do OS do host e possui trava de seguranca para comandos criticos."
             }

@@ -14,9 +14,9 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::ai::AiManager;
 use crate::models::{
-    AiChatRequest, AppInfo, AppSettings, BackupPreview, BackupSummary, Host, HostInput,
-    HostStatusResult, MacroInput, MacroItem, MultiExecHostResult, MultiExecRequest, SftpDirListing,
-    SshConnectRequest, UpdateInfo,
+    AiChatRequest, AiPromptPreviewRequest, AppInfo, AppSettings, BackupPreview, BackupSummary,
+    Host, HostInput, HostStatusResult, MacroInput, MacroItem, MultiExecHostResult,
+    MultiExecRequest, SftpDirListing, SshConnectRequest, UpdateInfo, DEFAULT_AI_SYSTEM_PROMPT,
 };
 use crate::ssh::SshManager;
 use crate::storage::Storage;
@@ -262,6 +262,22 @@ async fn ai_resolve_approval(
 }
 
 #[tauri::command]
+fn get_default_ai_system_prompt() -> String {
+    DEFAULT_AI_SYSTEM_PROMPT.to_string()
+}
+
+#[tauri::command]
+fn preview_ai_system_prompt(request: AiPromptPreviewRequest) -> String {
+    let ctx = request.host.unwrap_or_else(ai::example_host_context);
+    ai::compose_full_system_prompt(
+        &request.system_prompt,
+        &ctx,
+        request.read_only,
+        request.require_destructive_confirmation,
+    )
+}
+
+#[tauri::command]
 fn export_backup(
     app: AppHandle,
     storage: State<'_, Storage>,
@@ -336,6 +352,8 @@ pub fn run() {
             exec_multi_host,
             ai_chat_send,
             ai_resolve_approval,
+            get_default_ai_system_prompt,
+            preview_ai_system_prompt,
             export_backup,
             preview_backup,
             import_backup,

@@ -114,6 +114,9 @@ export interface AiSettings {
   maxIterations: number;
   chatPosition: AiChatPosition;
   autoFallback: boolean;
+  systemPrompt: string;
+  requireDestructiveConfirmation: boolean;
+  defaultReadOnlyMode: boolean;
 }
 
 export type CursorStyle = "block" | "bar" | "underline";
@@ -203,6 +206,23 @@ export interface AiHistoryMessage {
   content: string;
 }
 
+export interface PromptHostContext {
+  hostName: string;
+  osType: string;
+  username: string;
+  address: string;
+  port: number;
+  group: string;
+  tags: string[];
+}
+
+export interface AiPromptPreviewRequest {
+  systemPrompt: string;
+  readOnly: boolean;
+  requireDestructiveConfirmation: boolean;
+  host?: PromptHostContext | null;
+}
+
 export interface AiChatRequest {
   requestId: string;
   sessionId: string;
@@ -211,6 +231,8 @@ export interface AiChatRequest {
   username: string;
   address: string;
   port: number;
+  group: string;
+  tags: string[];
   readOnly: boolean;
   messages: AiHistoryMessage[];
 }

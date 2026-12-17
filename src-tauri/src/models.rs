@@ -14,6 +14,14 @@ pub const DEFAULT_KNOCK_DELAY_MS: u64 = 150;
 pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/gpt-4o-mini";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 
+pub const DEFAULT_AI_SYSTEM_PROMPT: &str = "Voce e o assistente tecnico especialista em administracao de redes, servidores e sistemas do NucleoDTI Terminal (Linux, MikroTik RouterOS, FortiOS, Palo Alto, VMware ESXi e Windows).\n\
+Diretrizes operacionais:\n\
+- Responda sempre em portugues do Brasil, de forma clara, objetiva e concisa.\n\
+- Sempre leia e analise cuidadosamente a saida completa de cada comando antes de decidir o proximo passo.\n\
+- Explique o diagnostico encontrado de maneira direta, indicando causa raiz e evidencias observadas.\n\
+- Priorize comandos de leitura/inspecao e sugira solucoes seguras, reversiveis e compativeis com a sintaxe exata do equipamento conectado.\n\
+- Nunca execute acoes destrutivas ou de alto impacto sem necessidade clara e aprovacao explicita do operador.";
+
 pub fn default_knock_delay_ms() -> u64 {
     DEFAULT_KNOCK_DELAY_MS
 }
@@ -48,6 +56,18 @@ fn default_ai_chat_position() -> String {
 
 fn default_ai_auto_fallback() -> bool {
     true
+}
+
+pub fn default_ai_system_prompt() -> String {
+    DEFAULT_AI_SYSTEM_PROMPT.to_string()
+}
+
+pub fn default_require_destructive_confirmation() -> bool {
+    true
+}
+
+pub fn default_read_only_mode() -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,6 +195,12 @@ pub struct AiSettings {
     pub chat_position: String,
     #[serde(default = "default_ai_auto_fallback")]
     pub auto_fallback: bool,
+    #[serde(default = "default_ai_system_prompt")]
+    pub system_prompt: String,
+    #[serde(default = "default_require_destructive_confirmation")]
+    pub require_destructive_confirmation: bool,
+    #[serde(default = "default_read_only_mode")]
+    pub default_read_only_mode: bool,
 }
 
 impl Default for AiSettings {
@@ -186,6 +212,9 @@ impl Default for AiSettings {
             max_iterations: default_ai_max_iterations(),
             chat_position: default_ai_chat_position(),
             auto_fallback: default_ai_auto_fallback(),
+            system_prompt: default_ai_system_prompt(),
+            require_destructive_confirmation: default_require_destructive_confirmation(),
+            default_read_only_mode: default_read_only_mode(),
         }
     }
 }
@@ -200,6 +229,9 @@ impl AiSettings {
         self.max_iterations = self.max_iterations.clamp(1, 20);
         if !matches!(self.chat_position.as_str(), "right" | "bottom") {
             self.chat_position = default_ai_chat_position();
+        }
+        if self.system_prompt.trim().is_empty() {
+            self.system_prompt = default_ai_system_prompt();
         }
         self
     }
@@ -355,6 +387,32 @@ pub struct AiHistoryMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PromptHostContext {
+    pub host_name: String,
+    pub os_type: String,
+    pub username: String,
+    pub address: String,
+    pub port: u16,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPromptPreviewRequest {
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_require_destructive_confirmation")]
+    pub require_destructive_confirmation: bool,
+    pub host: Option<PromptHostContext>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiChatRequest {
     pub request_id: String,
     pub session_id: String,
@@ -363,6 +421,10 @@ pub struct AiChatRequest {
     pub username: String,
     pub address: String,
     pub port: u16,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub read_only: bool,
     pub messages: Vec<AiHistoryMessage>,
 }
