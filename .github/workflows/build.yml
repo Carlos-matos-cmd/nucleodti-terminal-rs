@@ -39,6 +39,9 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
 
+      - name: Install frontend dependencies
+        run: npm ci
+
       - name: Sync release version (if provided)
         shell: pwsh
         env:
@@ -55,9 +58,6 @@ jobs:
           if ($targetVersion -ne "") {
             node scripts/sync-version.mjs $targetVersion
           }
-
-      - name: Install frontend dependencies
-        run: npm ci
 
       - name: Build portable Windows binary (no installer)
         run: npx tauri build --no-bundle
@@ -110,6 +110,9 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
 
+      - name: Install frontend dependencies
+        run: npm ci
+
       - name: Sync release version (if provided)
         shell: bash
         env:
@@ -126,9 +129,6 @@ jobs:
           if [[ -n "$TARGET_VERSION" ]]; then
             node scripts/sync-version.mjs "$TARGET_VERSION"
           fi
-
-      - name: Install frontend dependencies
-        run: npm ci
 
       - name: Build Linux AppImage and release binary
         env:

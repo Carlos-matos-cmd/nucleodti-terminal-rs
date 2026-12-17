@@ -11,9 +11,43 @@ pub const ALLOWED_OS_OPTIONS: &[&str] = &[
 ];
 
 pub const DEFAULT_KNOCK_DELAY_MS: u64 = 150;
+pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/gpt-4o-mini";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 
 pub fn default_knock_delay_ms() -> u64 {
     DEFAULT_KNOCK_DELAY_MS
+}
+
+fn default_ai_provider() -> String {
+    "openrouter".to_string()
+}
+
+fn default_openrouter_config() -> AiProviderConfig {
+    AiProviderConfig {
+        api_keys: Vec::new(),
+        active_key_index: 0,
+        model: DEFAULT_OPENROUTER_MODEL.to_string(),
+    }
+}
+
+fn default_gemini_config() -> AiProviderConfig {
+    AiProviderConfig {
+        api_keys: Vec::new(),
+        active_key_index: 0,
+        model: DEFAULT_GEMINI_MODEL.to_string(),
+    }
+}
+
+fn default_ai_max_iterations() -> u8 {
+    6
+}
+
+fn default_ai_chat_position() -> String {
+    "right".to_string()
+}
+
+fn default_ai_auto_fallback() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,12 +127,110 @@ pub struct MacroInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct AiProviderConfig {
+    #[serde(default)]
+    pub api_keys: Vec<String>,
+    #[serde(default)]
+    pub active_key_index: usize,
+    #[serde(default)]
+    pub model: String,
+}
+
+impl AiProviderConfig {
+    pub fn sanitized(mut self, default_model: &str) -> Self {
+        let mut clean_keys: Vec<String> = Vec::new();
+        for key in self.api_keys {
+            let trimmed = key.trim().to_string();
+            if !trimmed.is_empty() && !clean_keys.contains(&trimmed) {
+                clean_keys.push(trimmed);
+            }
+        }
+        self.api_keys = clean_keys;
+        if self.api_keys.is_empty() {
+            self.active_key_index = 0;
+        } else if self.active_key_index >= self.api_keys.len() {
+            self.active_key_index = 0;
+        }
+        if self.model.trim().is_empty() {
+            self.model = default_model.to_string();
+        } else {
+            self.model = self.model.trim().to_string();
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSettings {
+    #[serde(default = "default_ai_provider")]
+    pub provider: String,
+    #[serde(default = "default_openrouter_config")]
+    pub openrouter: AiProviderConfig,
+    #[serde(default = "default_gemini_config")]
+    pub gemini: AiProviderConfig,
+    #[serde(default = "default_ai_max_iterations")]
+    pub max_iterations: u8,
+    #[serde(default = "default_ai_chat_position")]
+    pub chat_position: String,
+    #[serde(default = "default_ai_auto_fallback")]
+    pub auto_fallback: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            provider: default_ai_provider(),
+            openrouter: default_openrouter_config(),
+            gemini: default_gemini_config(),
+            max_iterations: default_ai_max_iterations(),
+            chat_position: default_ai_chat_position(),
+            auto_fallback: default_ai_auto_fallback(),
+        }
+    }
+}
+
+impl AiSettings {
+    pub fn sanitized(mut self) -> Self {
+        if !matches!(self.provider.as_str(), "openrouter" | "gemini") {
+            self.provider = default_ai_provider();
+        }
+        self.openrouter = self.openrouter.sanitized(DEFAULT_OPENROUTER_MODEL);
+        self.gemini = self.gemini.sanitized(DEFAULT_GEMINI_MODEL);
+        self.max_iterations = self.max_iterations.clamp(1, 20);
+        if !matches!(self.chat_position.as_str(), "right" | "bottom") {
+            self.chat_position = default_ai_chat_position();
+        }
+        self
+    }
+
+    pub fn provider_config(&self, provider: &str) -> &AiProviderConfig {
+        if provider == "gemini" {
+            &self.gemini
+        } else {
+            &self.openrouter
+        }
+    }
+
+    pub fn provider_config_mut(&mut self, provider: &str) -> &mut AiProviderConfig {
+        if provider == "gemini" {
+            &mut self.gemini
+        } else {
+            &mut self.openrouter
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub font_size: u16,
     pub cursor_style: String,
     pub cursor_blink: bool,
     pub scrollback: u32,
     pub connect_timeout_secs: u64,
+    #[serde(default)]
+    pub ai: AiSettings,
 }
 
 impl Default for AppSettings {
@@ -109,6 +241,7 @@ impl Default for AppSettings {
             cursor_blink: true,
             scrollback: 5000,
             connect_timeout_secs: 15,
+            ai: AiSettings::default(),
         }
     }
 }
@@ -121,6 +254,7 @@ impl AppSettings {
         if !matches!(self.cursor_style.as_str(), "block" | "bar" | "underline") {
             self.cursor_style = "bar".to_string();
         }
+        self.ai = self.ai.sanitized();
         self
     }
 }
@@ -210,4 +344,86 @@ pub struct MultiExecHostResult {
     pub output: String,
     pub error: Option<String>,
     pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiHistoryMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiChatRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub host_name: String,
+    pub os_type: String,
+    pub username: String,
+    pub address: String,
+    pub port: u16,
+    pub read_only: bool,
+    pub messages: Vec<AiHistoryMessage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiChatEvent {
+    pub request_id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub message: Option<String>,
+    pub command: Option<String>,
+    pub reason: Option<String>,
+    pub output: Option<String>,
+    pub exit_code: Option<u32>,
+    pub approval_id: Option<String>,
+    pub matched_pattern: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub active_key_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPayload {
+    pub schema_version: u32,
+    pub app: String,
+    pub app_version: String,
+    pub exported_at_epoch_secs: u64,
+    pub hosts: Vec<Host>,
+    pub macros: Vec<MacroItem>,
+    pub settings: AppSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPreview {
+    pub schema_version: u32,
+    pub app_version: String,
+    pub exported_at_epoch_secs: u64,
+    pub hosts_count: usize,
+    pub macros_count: usize,
+    pub has_ai_keys: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSummary {
+    pub path: String,
+    pub hosts_count: usize,
+    pub macros_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag_name: String,
+    pub release_name: String,
+    pub body: String,
+    pub html_url: String,
+    pub published_at: Option<String>,
 }

@@ -21,7 +21,18 @@ for (const jsonPath of ["package.json", "src-tauri/tauri.conf.json"]) {
   fs.writeFileSync(jsonPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
 }
 
+if (fs.existsSync("package-lock.json")) {
+  const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+  lock.version = version;
+  if (lock.packages && lock.packages[""]) {
+    lock.packages[""].version = version;
+  }
+  fs.writeFileSync("package-lock.json", `${JSON.stringify(lock, null, 2)}\n`, "utf8");
+}
+
 const cargoTomlPath = "src-tauri/Cargo.toml";
 const cargoToml = fs.readFileSync(cargoTomlPath, "utf8");
 const updatedCargoToml = cargoToml.replace(/^version\s*=\s*"[^"]+"/m, `version = "${version}"`);
 fs.writeFileSync(cargoTomlPath, updatedCargoToml, "utf8");
+
+console.log(`Versao sincronizada com sucesso: ${version}`);

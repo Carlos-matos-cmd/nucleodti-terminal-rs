@@ -242,6 +242,81 @@ impl SshManager {
             close_cached_sftp(&slot).await;
         }
     }
+
+    /// Executes a non-interactive diagnostic command on the already-authenticated SSH session.
+    pub async fn exec_command(
+        &self,
+        session_id: &str,
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<(Option<u32>, String), String> {
+        let handle_slot = {
+            let guard = self.sessions.lock().await;
+            let entry = guard
+                .get(session_id)
+                .ok_or_else(|| "Sessao SSH nao encontrada ou desconectada.".to_string())?;
+            Arc::clone(&entry.handle)
+        };
+
+        let ssh_handle = {
+            let guard = handle_slot.lock().await;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "Sessao SSH ainda nao autenticada.".to_string())?
+        };
+
+        let timeout = Duration::from_secs(timeout_secs.clamp(5, 90));
+        let cmd_owned = command.replace("\r\n", "\n");
+
+        tokio::time::timeout(timeout, async move {
+            let mut channel = ssh_handle
+                .channel_open_session()
+                .await
+                .map_err(|e| format!("Falha ao abrir canal exec na sessao SSH: {}", e))?;
+
+            channel
+                .exec(true, cmd_owned.as_bytes())
+                .await
+                .map_err(|e| format!("Falha ao executar comando via SSH exec: {}", e))?;
+
+            const MAX_OUTPUT_BYTES: usize = 32 * 1024;
+            let mut output: Vec<u8> = Vec::new();
+            let mut truncated = false;
+            let mut exit_code: Option<u32> = None;
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                        if output.len() < MAX_OUTPUT_BYTES {
+                            let remaining = MAX_OUTPUT_BYTES - output.len();
+                            let slice = data.as_ref();
+                            if slice.len() <= remaining {
+                                output.extend_from_slice(slice);
+                            } else {
+                                output.extend_from_slice(&slice[..remaining]);
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+
+            let _ = channel.close().await;
+            let mut text = String::from_utf8_lossy(&output).into_owned();
+            if truncated {
+                text.push_str("\n...[saida truncada em 32 KB]");
+            }
+            Ok((exit_code, text))
+        })
+        .await
+        .map_err(|_| format!("Tempo limite de {}s excedido ao executar comando.", timeout.as_secs()))?
+    }
 }
 
 async fn close_cached_sftp(slot: &Arc<Mutex<Option<Arc<SftpSession>>>>) {

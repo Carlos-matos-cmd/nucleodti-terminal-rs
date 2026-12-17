@@ -1,0 +1,630 @@
+import { aiChatSend, aiResolveApproval } from "../api";
+import { icons } from "../icons";
+import type { AiChatEvent, AiHistoryMessage, AiSettings, Host } from "../types";
+import { escapeHtml, notifyModalClosed, showToast } from "./modal";
+
+const READ_ONLY_KEY = "nucleodti:ai:readOnly";
+
+type ChatFeedItem =
+  | { kind: "user"; content: string }
+  | { kind: "assistant"; content: string; meta?: string }
+  | { kind: "notice"; content: string }
+  | { kind: "error"; content: string }
+  | {
+      kind: "tool";
+      command: string;
+      reason: string;
+      status: "running" | "done" | "blocked";
+      output?: string;
+      exitCode?: number | null;
+    };
+
+interface SessionChatState {
+  items: ChatFeedItem[];
+  history: AiHistoryMessage[];
+  busy: boolean;
+  activeRequestId: string | null;
+}
+
+export interface AiChatPanelCallbacks {
+  onClose: () => void;
+  onOpenAiConfig: () => void;
+  onKeyRotated: () => void;
+}
+
+function generateId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+}
+
+/**
+ * Lightweight, XSS-safe markdown formatter supporting fenced code blocks with Copy buttons,
+ * inline code, bold text, and line breaks.
+ */
+function renderSafeMarkdown(raw: string): string {
+  const parts: string[] = [];
+  const fenceRegex = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  const formatInline = (segment: string): string => {
+    let safe = escapeHtml(segment);
+    safe = safe.replace(/`([^`\n]+)`/g, '<code class="chat-inline-code">$1</code>');
+    safe = safe.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    return safe.replace(/\n/g, "<br>");
+  };
+
+  while ((match = fenceRegex.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(`<div class="chat-text-block">${formatInline(raw.slice(lastIndex, match.index))}</div>`);
+    }
+    const lang = (match[1] || "shell").trim();
+    const code = match[2].replace(/\n$/, "");
+    parts.push(`
+      <div class="chat-code-block">
+        <div class="chat-code-block__bar">
+          <span>${escapeHtml(lang)}</span>
+          <button type="button" class="btn btn--xs btn--subtle" data-copy-code="${escapeHtml(code)}" title="Copiar comando">
+            <span class="btn__icon">${icons.copy}</span>
+            <span>Copiar</span>
+          </button>
+        </div>
+        <pre><code>${escapeHtml(code)}</code></pre>
+      </div>
+    `);
+    lastIndex = fenceRegex.lastIndex;
+  }
+
+  if (lastIndex < raw.length) {
+    parts.push(`<div class="chat-text-block">${formatInline(raw.slice(lastIndex))}</div>`);
+  }
+
+  return parts.join("");
+}
+
+function openCriticalCommandApprovalModal(params: {
+  command: string;
+  reason: string;
+  matchedPattern: string;
+  hostName: string;
+}): Promise<boolean> {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.style.zIndex = "1150";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+
+    backdrop.innerHTML = `
+      <div class="modal modal--md modal--danger-border">
+        <div class="modal__header modal__header--danger">
+          <div class="modal__title-row">
+            <span class="modal__icon modal__icon--danger">${icons.shield}</span>
+            <h2 class="modal__title">Trava de Seguranca — Comando Critico</h2>
+          </div>
+          <button type="button" class="icon-btn" data-approval-action="block" title="Bloquear">${icons.close}</button>
+        </div>
+
+        <div class="modal__body">
+          <p class="confirm-message">
+            O agente de IA solicitou a execucao de um comando potencialmente destrutivo em
+            <strong>${escapeHtml(params.hostName)}</strong>.
+          </p>
+
+          <div class="critical-pattern-row">
+            <span class="badge badge--error">Padrao detectado: ${escapeHtml(params.matchedPattern)}</span>
+          </div>
+
+          <pre class="critical-cmd-box"><code>${escapeHtml(params.command)}</code></pre>
+
+          ${
+            params.reason
+              ? `<p class="form-hint" style="margin-top: 10px;"><strong>Motivo informado pela IA:</strong> ${escapeHtml(params.reason)}</p>`
+              : ""
+          }
+          <p class="form-hint" style="margin-top: 8px;">
+            Revise cuidadosamente o comando acima. Clique em <strong>Autorizar Execucao</strong> apenas se tiver certeza absoluta.
+          </p>
+        </div>
+
+        <div class="modal__footer">
+          <button type="button" class="btn btn--subtle" data-approval-action="block">Bloquear</button>
+          <button type="button" class="btn btn--danger" data-approval-action="approve">Autorizar Execucao</button>
+        </div>
+      </div>
+    `;
+
+    let settled = false;
+    const finish = (approved: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener("keydown", onKeyDown, true);
+      backdrop.remove();
+      notifyModalClosed();
+      resolve(approved);
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(false);
+      }
+    };
+
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) {
+        finish(false);
+        return;
+      }
+      const btn = (event.target as HTMLElement).closest<HTMLElement>("[data-approval-action]");
+      if (btn?.dataset.approvalAction === "block") finish(false);
+      if (btn?.dataset.approvalAction === "approve") finish(true);
+    });
+
+    window.addEventListener("keydown", onKeyDown, true);
+    document.body.appendChild(backdrop);
+
+    // Focus the safe default button ("Bloquear") so accidental Enter never executes a destructive command
+    backdrop.querySelector<HTMLButtonElement>('[data-approval-action="block"]')?.focus();
+  });
+}
+
+export class AiChatPanel {
+  private rootEl: HTMLElement;
+  private callbacks: AiChatPanelCallbacks;
+  private aiSettings: AiSettings;
+  private states = new Map<string, SessionChatState>();
+
+  private currentSessionId: string | null = null;
+  private currentHost: Host | null = null;
+  private currentAddr = "";
+  private visible = false;
+  private readOnly = false;
+
+  private headerSubtitleEl!: HTMLElement;
+  private osBadgeEl!: HTMLElement;
+  private providerMetaEl!: HTMLElement;
+  private readOnlyInput!: HTMLInputElement;
+  private messagesEl!: HTMLElement;
+  private composerInput!: HTMLTextAreaElement;
+  private sendBtn!: HTMLButtonElement;
+
+  constructor(aiSettings: AiSettings, callbacks: AiChatPanelCallbacks) {
+    this.aiSettings = aiSettings;
+    this.callbacks = callbacks;
+
+    try {
+      this.readOnly = localStorage.getItem(READ_ONLY_KEY) === "true";
+    } catch {
+      this.readOnly = false;
+    }
+
+    this.rootEl = document.createElement("div");
+    this.rootEl.className = "ai-chat-root";
+    this.mount();
+  }
+
+  public getElement(): HTMLElement {
+    return this.rootEl;
+  }
+
+  private mount(): void {
+    this.rootEl.innerHTML = `
+      <div class="side-panel__header">
+        <div class="side-panel__title-group">
+          <span class="side-panel__icon">${icons.ai}</span>
+          <div class="side-panel__titles">
+            <h3 class="side-panel__title">Chat IA</h3>
+            <p class="side-panel__subtitle" id="ai-chat-subtitle">Sessao SSH</p>
+          </div>
+        </div>
+        <div class="side-panel__header-actions">
+          <button type="button" class="icon-btn icon-btn--xs" id="btn-ai-config" title="Configurar provedor e chaves de IA">${icons.key}</button>
+          <button type="button" class="icon-btn icon-btn--xs" id="btn-ai-clear" title="Limpar conversa desta aba">${icons.trash}</button>
+          <button type="button" class="icon-btn" id="btn-ai-close" title="Ocultar Chat IA">${icons.close}</button>
+        </div>
+      </div>
+
+      <div class="ai-chat-bar">
+        <div class="ai-chat-bar__meta">
+          <span class="badge badge--os badge--compact" id="ai-chat-os">Auto</span>
+          <button type="button" class="ai-provider-pill" id="ai-chat-provider" title="Clique para gerenciar chaves de IA"></button>
+        </div>
+        <label class="ai-readonly-toggle" title="Quando ativo, bloqueia qualquer execucao automatica na sessao SSH; apenas sugere comandos com botao de copiar">
+          <input type="checkbox" id="ai-readonly-checkbox" ${this.readOnly ? "checked" : ""} />
+          <span class="ai-readonly-toggle__icon">${icons.lock}</span>
+          <span>Modo Somente Leitura</span>
+        </label>
+      </div>
+
+      <div class="ai-chat-messages" id="ai-chat-messages"></div>
+
+      <form class="ai-chat-composer" id="ai-chat-form">
+        <textarea
+          id="ai-chat-input"
+          class="input ai-chat-textarea"
+          rows="2"
+          placeholder="Pergunte algo ou peca diagnostico para este host... (Enter envia)"
+        ></textarea>
+        <button type="submit" class="btn btn--primary ai-send-btn" id="btn-ai-send" title="Enviar mensagem">
+          <span class="btn__icon">${icons.send}</span>
+        </button>
+      </form>
+    `;
+
+    this.headerSubtitleEl = this.rootEl.querySelector<HTMLElement>("#ai-chat-subtitle")!;
+    this.osBadgeEl = this.rootEl.querySelector<HTMLElement>("#ai-chat-os")!;
+    this.providerMetaEl = this.rootEl.querySelector<HTMLElement>("#ai-chat-provider")!;
+    this.readOnlyInput = this.rootEl.querySelector<HTMLInputElement>("#ai-readonly-checkbox")!;
+    this.messagesEl = this.rootEl.querySelector<HTMLElement>("#ai-chat-messages")!;
+    this.composerInput = this.rootEl.querySelector<HTMLTextAreaElement>("#ai-chat-input")!;
+    this.sendBtn = this.rootEl.querySelector<HTMLButtonElement>("#btn-ai-send")!;
+
+    this.rootEl.querySelector<HTMLButtonElement>("#btn-ai-close")!.addEventListener("click", () => {
+      this.callbacks.onClose();
+    });
+
+    this.rootEl.querySelector<HTMLButtonElement>("#btn-ai-config")!.addEventListener("click", () => {
+      this.callbacks.onOpenAiConfig();
+    });
+
+    this.providerMetaEl.addEventListener("click", () => {
+      this.callbacks.onOpenAiConfig();
+    });
+
+    this.rootEl.querySelector<HTMLButtonElement>("#btn-ai-clear")!.addEventListener("click", () => {
+      if (!this.currentSessionId) return;
+      const state = this.ensureState(this.currentSessionId);
+      if (state.busy) return;
+      state.items = [];
+      state.history = [];
+      this.renderMessages();
+    });
+
+    this.readOnlyInput.addEventListener("change", () => {
+      this.readOnly = this.readOnlyInput.checked;
+      try {
+        localStorage.setItem(READ_ONLY_KEY, String(this.readOnly));
+      } catch {
+        // Ignore storage restrictions
+      }
+      this.syncHeader();
+    });
+
+    this.composerInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        void this.submitMessage();
+      }
+    });
+
+    this.rootEl.querySelector<HTMLFormElement>("#ai-chat-form")!.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.submitMessage();
+    });
+
+    this.messagesEl.addEventListener("click", (event) => {
+      const target = event.target as HTMLElement;
+
+      const copyBtn = target.closest<HTMLButtonElement>("[data-copy-code]");
+      if (copyBtn && copyBtn.dataset.copyCode !== undefined) {
+        void navigator.clipboard
+          ?.writeText(copyBtn.dataset.copyCode)
+          .then(() => showToast("Comando copiado para a area de transferencia.", "success"))
+          .catch(() => showToast("Nao foi possivel copiar.", "error"));
+        return;
+      }
+
+      if (target.closest('[data-open-ai-config="true"]')) {
+        this.callbacks.onOpenAiConfig();
+      }
+    });
+  }
+
+  public setAiSettings(aiSettings: AiSettings): void {
+    this.aiSettings = aiSettings;
+    this.syncHeader();
+    if (this.visible) {
+      this.renderMessages();
+    }
+  }
+
+  public setSession(
+    sessionId: string | null,
+    host: Host | null,
+    connectedAddr: string,
+    isVisible: boolean,
+  ): void {
+    this.currentSessionId = sessionId;
+    this.currentHost = host;
+    this.currentAddr = connectedAddr;
+    this.visible = isVisible;
+
+    if (!isVisible || !sessionId || !host) {
+      return;
+    }
+
+    this.ensureState(sessionId);
+    this.syncHeader();
+    this.renderMessages();
+  }
+
+  public removeSession(sessionId: string): void {
+    this.states.delete(sessionId);
+  }
+
+  private ensureState(sessionId: string): SessionChatState {
+    let state = this.states.get(sessionId);
+    if (!state) {
+      state = {
+        items: [],
+        history: [],
+        busy: false,
+        activeRequestId: null,
+      };
+      this.states.set(sessionId, state);
+    }
+    return state;
+  }
+
+  private hasAnyConfiguredKey(): boolean {
+    return (
+      (this.aiSettings.openrouter?.apiKeys?.length || 0) > 0 ||
+      (this.aiSettings.gemini?.apiKeys?.length || 0) > 0
+    );
+  }
+
+  private syncHeader(): void {
+    if (this.currentHost) {
+      this.headerSubtitleEl.textContent = `${this.currentHost.name} • ${this.currentAddr || this.currentHost.addresses[0] || ""}`;
+      this.osBadgeEl.textContent = this.currentHost.os || "Auto / Generico";
+    }
+
+    const isGemini = this.aiSettings.provider === "gemini";
+    const provCfg = isGemini ? this.aiSettings.gemini : this.aiSettings.openrouter;
+    const provName = isGemini ? "Gemini" : "OpenRouter";
+    const keyCount = provCfg?.apiKeys?.length || 0;
+
+    if (!this.hasAnyConfiguredKey()) {
+      this.providerMetaEl.textContent = "Configurar API Key";
+      this.providerMetaEl.classList.add("is-warning");
+    } else {
+      this.providerMetaEl.textContent =
+        keyCount > 0
+          ? `${provName} • ${provCfg.model} (#${(provCfg.activeKeyIndex ?? 0) + 1}/${keyCount})`
+          : `${provName} (fallback ativo)`;
+      this.providerMetaEl.classList.remove("is-warning");
+    }
+
+    const state = this.currentSessionId ? this.states.get(this.currentSessionId) : null;
+    const isBusy = Boolean(state?.busy);
+    this.sendBtn.disabled = isBusy;
+    this.composerInput.disabled = isBusy;
+  }
+
+  private async submitMessage(): Promise<void> {
+    if (!this.currentSessionId || !this.currentHost) return;
+    const state = this.ensureState(this.currentSessionId);
+    if (state.busy) return;
+
+    const text = this.composerInput.value.trim();
+    if (!text) return;
+
+    if (!this.hasAnyConfiguredKey()) {
+      showToast("Cadastre ao menos uma chave de API em Configuracoes > Inteligencia Artificial.", "info");
+      this.callbacks.onOpenAiConfig();
+      return;
+    }
+
+    this.composerInput.value = "";
+    state.items.push({ kind: "user", content: text });
+    state.history.push({ role: "user", content: text });
+    state.busy = true;
+    const requestId = generateId("ai");
+    state.activeRequestId = requestId;
+
+    this.syncHeader();
+    this.renderMessages(true);
+
+    const sessionId = this.currentSessionId;
+    const host = this.currentHost;
+    const address = this.currentAddr || host.addresses[0] || "";
+
+    try {
+      await aiChatSend({
+        requestId,
+        sessionId,
+        hostName: host.name,
+        osType: host.os || "Auto / Generico",
+        username: host.username,
+        address,
+        port: host.port,
+        readOnly: this.readOnly,
+        messages: [...state.history],
+      });
+    } catch {
+      // Errors are also delivered via ai-chat-event; ensure busy flag clears safely
+      if (state.activeRequestId === requestId) {
+        state.busy = false;
+        state.activeRequestId = null;
+        this.syncHeader();
+        this.renderMessages(true);
+      }
+    }
+  }
+
+  public handleAiEvent(event: AiChatEvent): void {
+    const state = this.states.get(event.sessionId);
+    if (!state) return;
+
+    if (event.kind === "notice" && event.message) {
+      state.items.push({ kind: "notice", content: event.message });
+      this.callbacks.onKeyRotated();
+    } else if (event.kind === "tool_start" && event.command) {
+      state.items.push({
+        kind: "tool",
+        command: event.command,
+        reason: event.reason || "",
+        status: "running",
+      });
+    } else if (event.kind === "tool_result" && event.command) {
+      const runningTool = [...state.items]
+        .reverse()
+        .find((it) => it.kind === "tool" && it.command === event.command && it.status === "running");
+      if (runningTool && runningTool.kind === "tool") {
+        runningTool.status = "done";
+        runningTool.output = event.output || "(Sem saida)";
+        runningTool.exitCode = event.exitCode ?? null;
+      } else {
+        state.items.push({
+          kind: "tool",
+          command: event.command,
+          reason: event.reason || "",
+          status: "done",
+          output: event.output || "(Sem saida)",
+          exitCode: event.exitCode ?? null,
+        });
+      }
+    } else if (event.kind === "tool_blocked" && event.command) {
+      state.items.push({
+        kind: "tool",
+        command: event.command,
+        reason: event.reason || "",
+        status: "blocked",
+        output: event.message || "Bloqueado pelo usuario pela trava de seguranca.",
+      });
+    } else if (event.kind === "approval_required" && event.approvalId && event.command) {
+      const approvalId = event.approvalId;
+      const hostName =
+        this.currentSessionId === event.sessionId && this.currentHost
+          ? this.currentHost.name
+          : "Host SSH";
+
+      void openCriticalCommandApprovalModal({
+        command: event.command,
+        reason: event.reason || "",
+        matchedPattern: event.matchedPattern || "comando critico",
+        hostName,
+      }).then((approved) => {
+        void aiResolveApproval(approvalId, approved).catch(() => {});
+      });
+    } else if (event.kind === "assistant_message" && event.message) {
+      const provName = event.provider === "gemini" ? "Google Gemini" : event.provider === "openrouter" ? "OpenRouter" : "";
+      const meta = provName && event.model ? `${provName} • ${event.model}` : undefined;
+      state.items.push({ kind: "assistant", content: event.message, meta });
+      state.history.push({ role: "assistant", content: event.message });
+    } else if (event.kind === "error" && event.message) {
+      state.items.push({ kind: "error", content: event.message });
+      state.busy = false;
+      state.activeRequestId = null;
+    } else if (event.kind === "done") {
+      state.busy = false;
+      state.activeRequestId = null;
+    }
+
+    if (this.currentSessionId === event.sessionId) {
+      this.syncHeader();
+      this.renderMessages(true);
+    }
+  }
+
+  private renderMessages(scrollToBottom = false): void {
+    if (!this.currentSessionId) return;
+    const state = this.ensureState(this.currentSessionId);
+
+    if (state.items.length === 0) {
+      const hasKeys = this.hasAnyConfiguredKey();
+      const osName = this.currentHost?.os || "Auto / Generico";
+      this.messagesEl.innerHTML = `
+        <div class="ai-welcome">
+          <div class="ai-welcome__icon">${icons.ai}</div>
+          <h4>Assistente pronto para ${escapeHtml(osName)}</h4>
+          <p>
+            ${
+              this.readOnly
+                ? "Modo Somente Leitura ativo: a IA sugerira comandos com botao de copiar sem executar nada automaticamente."
+                : "Peca diagnosticos ou comandos. A IA usa a sintaxe exata do OS do host e possui trava de seguranca para comandos criticos."
+            }
+          </p>
+          ${
+            !hasKeys
+              ? `<button type="button" class="btn btn--xs btn--primary" data-open-ai-config="true">
+                  <span class="btn__icon">${icons.key}</span>
+                  <span>Configurar Chaves de IA</span>
+                </button>`
+              : ""
+          }
+        </div>
+      `;
+      return;
+    }
+
+    const itemsHtml = state.items
+      .map((item) => {
+        if (item.kind === "user") {
+          return `
+            <div class="chat-msg chat-msg--user">
+              <div class="chat-bubble chat-bubble--user">${escapeHtml(item.content).replace(/\n/g, "<br>")}</div>
+            </div>
+          `;
+        }
+        if (item.kind === "assistant") {
+          return `
+            <div class="chat-msg chat-msg--assistant">
+              <div class="chat-bubble chat-bubble--assistant">
+                ${renderSafeMarkdown(item.content)}
+                ${item.meta ? `<div class="chat-bubble__meta">${escapeHtml(item.meta)}</div>` : ""}
+              </div>
+            </div>
+          `;
+        }
+        if (item.kind === "notice") {
+          return `<div class="chat-notice">${escapeHtml(item.content)}</div>`;
+        }
+        if (item.kind === "error") {
+          return `<div class="chat-error">${escapeHtml(item.content)}</div>`;
+        }
+        // Tool execution block
+        const statusBadge =
+          item.status === "running"
+            ? `<span class="badge badge--ips badge--compact">Executando...</span>`
+            : item.status === "blocked"
+              ? `<span class="badge badge--error badge--compact">Bloqueado</span>`
+              : item.exitCode === 0 || item.exitCode === null
+                ? `<span class="badge badge--success badge--compact">Concluido</span>`
+                : `<span class="badge badge--error badge--compact">Exit ${item.exitCode}</span>`;
+
+        return `
+          <div class="chat-tool-card chat-tool-card--${item.status}">
+            <div class="chat-tool-card__header">
+              <code class="chat-tool-card__cmd">$ ${escapeHtml(item.command)}</code>
+              <div class="chat-tool-card__actions">
+                ${statusBadge}
+                <button type="button" class="icon-btn icon-btn--xs" data-copy-code="${escapeHtml(item.command)}" title="Copiar comando">${icons.copy}</button>
+              </div>
+            </div>
+            ${item.reason ? `<div class="chat-tool-card__reason">${escapeHtml(item.reason)}</div>` : ""}
+            ${
+              item.output
+                ? `<pre class="chat-tool-card__output"><code>${escapeHtml(item.output)}</code></pre>`
+                : ""
+            }
+          </div>
+        `;
+      })
+      .join("");
+
+    const typingHtml = state.busy
+      ? `<div class="chat-typing"><span class="spinner spinner--sm"></span><span>IA analisando...</span></div>`
+      : "";
+
+    this.messagesEl.innerHTML = `${itemsHtml}${typingHtml}`;
+
+    if (scrollToBottom) {
+      this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+    }
+  }
+}

@@ -5,8 +5,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 import type {
+  AiChatEvent,
+  AiChatRequest,
   AppInfo,
   AppSettings,
+  BackupPreview,
+  BackupSummary,
   Host,
   HostInput,
   HostStatusResult,
@@ -18,6 +22,7 @@ import type {
   SshConnectRequest,
   SshDataEvent,
   SshStatusEvent,
+  UpdateInfo,
 } from "./types";
 
 const encoder = new TextEncoder();
@@ -176,8 +181,66 @@ export async function pickDownloadDestination(defaultFileName: string): Promise<
   return target ?? null;
 }
 
+export async function pickBackupExportPath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const target = await saveDialog({
+    title: "Exportar backup de dados (.json)",
+    defaultPath: "nucleodti-terminal-backup.json",
+    filters: [{ name: "Backup JSON", extensions: ["json"] }],
+  });
+  return target ?? null;
+}
+
+export async function pickBackupImportPath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    multiple: false,
+    directory: false,
+    title: "Selecionar arquivo de backup (.json)",
+    filters: [{ name: "Backup JSON", extensions: ["json"] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? (selected[0] ?? null) : selected;
+}
+
+export async function exportBackup(filePath: string): Promise<BackupSummary> {
+  return invoke<BackupSummary>("export_backup", { filePath });
+}
+
+export async function previewBackup(filePath: string): Promise<BackupPreview> {
+  return invoke<BackupPreview>("preview_backup", { filePath });
+}
+
+export async function importBackup(
+  filePath: string,
+  mode: "merge" | "replace",
+): Promise<BackupSummary> {
+  return invoke<BackupSummary>("import_backup", { filePath, mode });
+}
+
+export async function openConfigDir(): Promise<void> {
+  return invoke<void>("open_config_dir");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>("open_external_url", { url });
+}
+
+export async function checkForUpdates(): Promise<UpdateInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<UpdateInfo | null>("check_for_updates");
+}
+
 export async function execMultiHost(request: MultiExecRequest): Promise<MultiExecHostResult[]> {
   return invoke<MultiExecHostResult[]>("exec_multi_host", { request });
+}
+
+export async function aiChatSend(request: AiChatRequest): Promise<void> {
+  return invoke<void>("ai_chat_send", { request });
+}
+
+export async function aiResolveApproval(approvalId: string, approved: boolean): Promise<void> {
+  return invoke<void>("ai_resolve_approval", { approvalId, approved });
 }
 
 export async function onSshData(handler: (event: SshDataEvent) => void): Promise<UnlistenFn> {
@@ -201,6 +264,13 @@ export async function onMultiExecProgress(
     return () => {};
   }
   return listen<MultiExecHostResult>("multi-exec-progress", (ev) => handler(ev.payload));
+}
+
+export async function onAiChatEvent(handler: (event: AiChatEvent) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<AiChatEvent>("ai-chat-event", (ev) => handler(ev.payload));
 }
 
 export function decodeBase64ToBytes(b64: string): Uint8Array {

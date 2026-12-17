@@ -38,6 +38,7 @@ russh = { version = "0.66", default-features = false, features = [
 ] }
 russh-sftp = "4"
 tauri-plugin-dialog = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"

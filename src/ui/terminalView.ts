@@ -12,6 +12,7 @@ import {
 } from "../api";
 import { icons } from "../icons";
 import type {
+  AiChatEvent,
   AppSettings,
   Host,
   MacroInput,
@@ -22,6 +23,7 @@ import type {
   SshSessionStatus,
   SshStatusEvent,
 } from "../types";
+import { AiChatPanel } from "./aiChatPanel";
 import { MacrosPanel } from "./macrosPanel";
 import { confirmDialog, escapeHtml, showToast } from "./modal";
 import { SftpPanel } from "./sftpPanel";
@@ -72,6 +74,8 @@ export interface TerminalViewCallbacks {
   onStateChange: () => void;
   onGoToHosts: () => void;
   onRequestClosePanel: (panel: SidePanelKey) => void;
+  onOpenAiConfig: () => void;
+  onAiKeyRotated: () => void;
   onSaveMacro: (input: MacroInput) => Promise<void>;
   onDeleteMacro: (macro: MacroItem) => Promise<void>;
 }
@@ -101,10 +105,12 @@ export class TerminalView {
   private filesPanelEl!: HTMLElement;
   private rightDockEl!: HTMLElement;
   private macrosPanelEl!: HTMLElement;
-  private aiPanelEl!: HTMLElement;
+  private aiRightSlotEl!: HTMLElement;
+  private aiBottomSlotEl!: HTMLElement;
 
   private sftpPanel!: SftpPanel;
   private macrosPanel!: MacrosPanel;
+  private aiChatPanel!: AiChatPanel;
 
   private resizeObserver: ResizeObserver | null = null;
   private resizeRaf: number | null = null;
@@ -127,26 +133,30 @@ export class TerminalView {
         <div class="terminal-workspace">
           <aside class="side-panel side-panel--left" id="panel-sftp" hidden></aside>
 
-          <div class="terminal-stage" id="terminal-stage">
-            <div class="terminal-empty" id="terminal-empty">
-              <div class="empty-state">
-                <div class="empty-state__icon">${icons.terminal}</div>
-                <h2 class="empty-state__title">Nenhuma sessao SSH aberta</h2>
-                <p class="empty-state__text">
-                  Selecione um host cadastrado na aba Hosts para iniciar um terminal SSH interativo em nova aba.
-                </p>
-                <button type="button" class="btn btn--primary" id="btn-go-hosts">
-                  <span class="btn__icon">${icons.hosts}</span>
-                  <span>Ir para Hosts</span>
-                </button>
+          <div class="terminal-center-col">
+            <div class="terminal-stage" id="terminal-stage">
+              <div class="terminal-empty" id="terminal-empty">
+                <div class="empty-state">
+                  <div class="empty-state__icon">${icons.terminal}</div>
+                  <h2 class="empty-state__title">Nenhuma sessao SSH aberta</h2>
+                  <p class="empty-state__text">
+                    Selecione um host cadastrado na aba Hosts para iniciar um terminal SSH interativo em nova aba.
+                  </p>
+                  <button type="button" class="btn btn--primary" id="btn-go-hosts">
+                    <span class="btn__icon">${icons.hosts}</span>
+                    <span>Ir para Hosts</span>
+                  </button>
+                </div>
               </div>
+              <div class="terminal-panes" id="terminal-panes" hidden></div>
             </div>
-            <div class="terminal-panes" id="terminal-panes" hidden></div>
+
+            <aside class="side-panel side-panel--bottom" id="panel-ai-bottom" hidden></aside>
           </div>
 
           <div class="side-dock-right" id="side-dock-right" hidden>
             <aside class="side-panel side-panel--right" id="panel-macros" hidden></aside>
-            <aside class="side-panel side-panel--right" id="panel-ai" hidden></aside>
+            <aside class="side-panel side-panel--right" id="panel-ai-right" hidden></aside>
           </div>
         </div>
       </div>
@@ -160,7 +170,8 @@ export class TerminalView {
     this.filesPanelEl = this.container.querySelector<HTMLElement>("#panel-sftp")!;
     this.rightDockEl = this.container.querySelector<HTMLElement>("#side-dock-right")!;
     this.macrosPanelEl = this.container.querySelector<HTMLElement>("#panel-macros")!;
-    this.aiPanelEl = this.container.querySelector<HTMLElement>("#panel-ai")!;
+    this.aiRightSlotEl = this.container.querySelector<HTMLElement>("#panel-ai-right")!;
+    this.aiBottomSlotEl = this.container.querySelector<HTMLElement>("#panel-ai-bottom")!;
 
     this.sftpPanel = new SftpPanel(this.filesPanelEl, {
       onClose: () => this.callbacks.onRequestClosePanel("files"),
@@ -176,10 +187,10 @@ export class TerminalView {
       onClose: () => this.callbacks.onRequestClosePanel("macros"),
     });
 
-    this.aiPanelEl.addEventListener("click", (event) => {
-      if ((event.target as HTMLElement).closest('[data-close-ai="true"]')) {
-        this.callbacks.onRequestClosePanel("ai");
-      }
+    this.aiChatPanel = new AiChatPanel(this.settings.ai, {
+      onClose: () => this.callbacks.onRequestClosePanel("ai"),
+      onOpenAiConfig: () => this.callbacks.onOpenAiConfig(),
+      onKeyRotated: () => this.callbacks.onAiKeyRotated(),
     });
 
     this.container.querySelector<HTMLButtonElement>("#btn-go-hosts")!.addEventListener("click", () => {
@@ -201,7 +212,6 @@ export class TerminalView {
       }
     });
 
-    // Middle click closes tab
     this.tabStripEl.addEventListener("auxclick", (event) => {
       if (event.button !== 1) return;
       const tabEl = (event.target as HTMLElement).closest<HTMLElement>("[data-tab-id]");
@@ -218,7 +228,7 @@ export class TerminalView {
       }
     });
 
-    // Clicking anywhere on the terminal stage always restores focus to the active xterm.
+    // Clicking anywhere on the terminal stage always returns keyboard focus to xterm.js.
     this.stageEl.addEventListener("pointerdown", () => {
       if (this.visible && this.activeTabId) {
         requestAnimationFrame(() => this.focusActiveTerminal());
@@ -264,13 +274,19 @@ export class TerminalView {
 
   public applySettings(settings: AppSettings): void {
     this.settings = { ...settings };
+    this.aiChatPanel.setAiSettings(settings.ai);
     for (const tab of this.tabs) {
       tab.term.options.fontSize = settings.fontSize;
       tab.term.options.cursorStyle = settings.cursorStyle;
       tab.term.options.cursorBlink = settings.cursorBlink;
       tab.term.options.scrollback = settings.scrollback;
     }
+    this.syncSidePanels();
     this.scheduleFit(false);
+  }
+
+  public handleAiChatEvent(event: AiChatEvent): void {
+    this.aiChatPanel.handleAiEvent(event);
   }
 
   public syncUpdatedHost(updatedHost: Host): void {
@@ -445,7 +461,6 @@ export class TerminalView {
       showToast(typeof err === "string" ? err : String(err), "error");
     });
 
-    // Immediately return keyboard focus to the active xterm.js terminal
     this.focusActiveTerminal();
   }
 
@@ -511,6 +526,7 @@ export class TerminalView {
     removed.term.dispose();
     removed.paneEl.remove();
     this.sftpPanel.removeSession(sessionId);
+    this.aiChatPanel.removeSession(sessionId);
 
     if (this.activeTabId === sessionId) {
       const next = this.tabs[idx] || this.tabs[idx - 1] || null;
@@ -687,6 +703,7 @@ export class TerminalView {
     const showFiles = canShowPanels && this.panelToggles.files;
     const showMacros = canShowPanels && this.panelToggles.macros;
     const showAi = canShowPanels && this.panelToggles.ai;
+    const aiBottom = this.settings.ai.chatPosition === "bottom";
 
     this.sftpPanel.setSession(
       active ? active.id : null,
@@ -697,44 +714,26 @@ export class TerminalView {
 
     this.macrosPanel.setVisible(showMacros);
 
-    if (showAi && active) {
-      this.aiPanelEl.hidden = false;
-      this.aiPanelEl.innerHTML = `
-        <div class="side-panel__header">
-          <div class="side-panel__title-group">
-            <span class="side-panel__icon">${icons.ai}</span>
-            <div class="side-panel__titles">
-              <h3 class="side-panel__title">Chat IA</h3>
-              <p class="side-panel__subtitle">${escapeHtml(active.host.name)}</p>
-            </div>
-          </div>
-          <button type="button" class="icon-btn" data-close-ai="true" title="Ocultar painel Chat IA">${icons.close}</button>
-        </div>
-
-        <div class="side-panel__context">
-          <div class="side-panel__context-row">
-            <span class="term-tab__dot term-tab__dot--connected"></span>
-            <strong>${escapeHtml(active.host.name)}</strong>
-          </div>
-          <code class="side-panel__endpoint">${escapeHtml(active.host.username)}@${escapeHtml(addr)}:${active.host.port}</code>
-          <span class="badge badge--os badge--compact">${escapeHtml(active.host.os)}</span>
-        </div>
-
-        <div class="side-panel__body">
-          <div class="side-panel__placeholder">
-            <div class="side-panel__placeholder-icon">${icons.ai}</div>
-            <h4>Assistente IA Contextual</h4>
-            <p>Painel preparado para a proxima fase com integracao direta ao contexto do servidor conectado e ao terminal ativo.</p>
-          </div>
-        </div>
-      `;
-    } else {
-      this.aiPanelEl.hidden = true;
-      this.aiPanelEl.innerHTML = "";
+    // Mount AiChatPanel dynamically into either the bottom or right dock without losing state
+    const chatEl = this.aiChatPanel.getElement();
+    const targetSlot = aiBottom ? this.aiBottomSlotEl : this.aiRightSlotEl;
+    if (chatEl.parentElement !== targetSlot) {
+      targetSlot.appendChild(chatEl);
     }
 
-    const showRightDock = showMacros || showAi;
+    this.aiBottomSlotEl.hidden = !(showAi && aiBottom);
+    this.aiRightSlotEl.hidden = !(showAi && !aiBottom);
+
+    this.aiChatPanel.setSession(
+      active ? active.id : null,
+      active ? active.host : null,
+      addr,
+      showAi,
+    );
+
+    const showAiRight = showAi && !aiBottom;
+    const showRightDock = showMacros || showAiRight;
     this.rightDockEl.hidden = !showRightDock;
-    this.rightDockEl.classList.toggle("is-stacked", showMacros && showAi);
+    this.rightDockEl.classList.toggle("is-stacked", showMacros && showAiRight);
   }
 }

@@ -45,13 +45,11 @@ export interface Host {
   password: string;
   os: string;
   group: string;
-  tags: VecString;
+  tags: string[];
   color: string;
   portKnocking: PortKnockRule[];
   knockDelayMs: number;
 }
-
-type VecString = string[];
 
 export interface HostInput {
   id?: string | null;
@@ -100,6 +98,24 @@ export interface MacroInput {
   description: string;
 }
 
+export type AiProviderId = "openrouter" | "gemini";
+export type AiChatPosition = "right" | "bottom";
+
+export interface AiProviderConfig {
+  apiKeys: string[];
+  activeKeyIndex: number;
+  model: string;
+}
+
+export interface AiSettings {
+  provider: AiProviderId;
+  openrouter: AiProviderConfig;
+  gemini: AiProviderConfig;
+  maxIterations: number;
+  chatPosition: AiChatPosition;
+  autoFallback: boolean;
+}
+
 export type CursorStyle = "block" | "bar" | "underline";
 
 export interface AppSettings {
@@ -108,6 +124,7 @@ export interface AppSettings {
   cursorBlink: boolean;
   scrollback: number;
   connectTimeoutSecs: number;
+  ai: AiSettings;
 }
 
 export interface AppInfo {
@@ -179,6 +196,74 @@ export interface MultiExecHostResult {
   output: string;
   error: string | null;
   durationMs: number;
+}
+
+export interface AiHistoryMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface AiChatRequest {
+  requestId: string;
+  sessionId: string;
+  hostName: string;
+  osType: string;
+  username: string;
+  address: string;
+  port: number;
+  readOnly: boolean;
+  messages: AiHistoryMessage[];
+}
+
+export type AiChatEventKind =
+  | "notice"
+  | "tool_start"
+  | "tool_result"
+  | "tool_blocked"
+  | "approval_required"
+  | "assistant_message"
+  | "error"
+  | "done";
+
+export interface AiChatEvent {
+  requestId: string;
+  sessionId: string;
+  kind: AiChatEventKind;
+  message?: string | null;
+  command?: string | null;
+  reason?: string | null;
+  output?: string | null;
+  exitCode?: number | null;
+  approvalId?: string | null;
+  matchedPattern?: string | null;
+  provider?: AiProviderId | null;
+  model?: string | null;
+  activeKeyIndex?: number | null;
+}
+
+export interface BackupPreview {
+  schemaVersion: number;
+  appVersion: string;
+  exportedAtEpochSecs: number;
+  hostsCount: number;
+  macrosCount: number;
+  hasAiKeys: boolean;
+}
+
+export interface BackupSummary {
+  path: string;
+  hostsCount: number;
+  macrosCount: number;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  releaseName: string;
+  body: string;
+  htmlUrl: string;
+  publishedAt?: string | null;
 }
 
 export type ActiveView = "hosts" | "terminal";

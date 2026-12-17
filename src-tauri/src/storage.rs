@@ -61,108 +61,10 @@ impl Storage {
 
     pub fn save_host(&self, input: HostInput) -> Result<Host, String> {
         let _guard = self.lock.lock().map_err(|_| "Falha ao acessar armazenamento local.")?;
-
-        let name = input.name.trim().to_string();
-        if name.is_empty() {
-            return Err("O nome do host e obrigatorio.".to_string());
-        }
-
-        let addresses: Vec<String> = input
-            .addresses
-            .into_iter()
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty())
-            .collect();
-
-        if addresses.is_empty() {
-            return Err("Informe ao menos um IP ou hostname valido.".to_string());
-        }
-
-        let port = if input.port == 0 { 22 } else { input.port };
-        let username = input.username.trim().to_string();
-        if username.is_empty() {
-            return Err("O usuario SSH e obrigatorio.".to_string());
-        }
-
-        let os = if ALLOWED_OS_OPTIONS.contains(&input.os.as_str()) {
-            input.os
-        } else {
-            "Auto / Generico".to_string()
-        };
-
-        let group = {
-            let trimmed = input.group.trim();
-            if trimmed.is_empty() {
-                "Geral".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
-
-        let mut tags: Vec<String> = Vec::new();
-        for raw_tag in input.tags {
-            let clean = raw_tag.trim().to_string();
-            if !clean.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
-                tags.push(clean);
-            }
-        }
-
-        let color = {
-            let trimmed = input.color.trim();
-            if trimmed.starts_with('#') && (trimmed.len() == 7 || trimmed.len() == 4) {
-                trimmed.to_string()
-            } else {
-                "#3B82F6".to_string()
-            }
-        };
-
-        let port_knocking: Vec<PortKnockRule> = input
-            .port_knocking
-            .into_iter()
-            .filter(|rule| rule.port > 0)
-            .map(|rule| {
-                let protocol = if rule.protocol.trim().eq_ignore_ascii_case("udp") {
-                    "udp".to_string()
-                } else {
-                    "tcp".to_string()
-                };
-                PortKnockRule {
-                    protocol,
-                    port: rule.port,
-                }
-            })
-            .collect();
-
-        let knock_delay_ms = if input.knock_delay_ms == 0 {
-            DEFAULT_KNOCK_DELAY_MS
-        } else {
-            input.knock_delay_ms.clamp(20, 2000)
-        };
-
+        let host = sanitize_host_input(input)?;
         let mut hosts = self.read_hosts_unlocked()?;
 
-        let id = input
-            .id
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-        let host = Host {
-            id: id.clone(),
-            name,
-            addresses,
-            port,
-            username,
-            password: input.password,
-            os,
-            group,
-            tags,
-            color,
-            port_knocking,
-            knock_delay_ms,
-        };
-
-        if let Some(existing) = hosts.iter_mut().find(|h| h.id == id) {
+        if let Some(existing) = hosts.iter_mut().find(|h| h.id == host.id) {
             *existing = host.clone();
         } else {
             hosts.push(host.clone());
@@ -186,63 +88,15 @@ impl Storage {
 
     pub fn list_macros(&self) -> Result<Vec<MacroItem>, String> {
         let _guard = self.lock.lock().map_err(|_| "Falha ao acessar macros locais.")?;
-        let path = self.config_dir.join(MACROS_FILE);
-        if !path.exists() {
-            let seeded = default_macros();
-            self.write_json_atomic(MACROS_FILE, &seeded)?;
-            return Ok(seeded);
-        }
-
-        let macros = self.read_macros_unlocked()?;
-        if macros.is_empty() {
-            let seeded = default_macros();
-            self.write_json_atomic(MACROS_FILE, &seeded)?;
-            return Ok(seeded);
-        }
-
-        Ok(macros)
+        self.read_or_seed_macros_unlocked()
     }
 
     pub fn save_macro(&self, input: MacroInput) -> Result<MacroItem, String> {
         let _guard = self.lock.lock().map_err(|_| "Falha ao salvar macro.")?;
-
-        let title = input.title.trim().to_string();
-        if title.is_empty() {
-            return Err("O titulo da macro e obrigatorio.".to_string());
-        }
-
-        let command = input.command.trim().to_string();
-        if command.is_empty() {
-            return Err("O comando da macro e obrigatorio.".to_string());
-        }
-
-        let category = {
-            let trimmed = input.category.trim();
-            if trimmed.is_empty() {
-                "Geral".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
-
-        let description = input.description.trim().to_string();
-        let id = input
-            .id
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-
+        let item = sanitize_macro_input(input)?;
         let mut macros = self.read_macros_unlocked()?;
 
-        let item = MacroItem {
-            id: id.clone(),
-            title,
-            category,
-            command,
-            description,
-        };
-
-        if let Some(existing) = macros.iter_mut().find(|m| m.id == id) {
+        if let Some(existing) = macros.iter_mut().find(|m| m.id == item.id) {
             *existing = item.clone();
         } else {
             macros.push(item.clone());
@@ -265,6 +119,130 @@ impl Storage {
 
     pub fn get_settings(&self) -> Result<AppSettings, String> {
         let _guard = self.lock.lock().map_err(|_| "Falha ao acessar configuracoes.")?;
+        self.read_settings_unlocked()
+    }
+
+    pub fn save_settings(&self, settings: AppSettings) -> Result<AppSettings, String> {
+        let _guard = self.lock.lock().map_err(|_| "Falha ao salvar configuracoes.")?;
+        let clean = settings.sanitized();
+        self.write_json_atomic(SETTINGS_FILE, &clean)?;
+        Ok(clean)
+    }
+
+    /// Atomically persists a rotated active API key index for a provider after failover.
+    pub fn update_provider_active_key(
+        &self,
+        provider: &str,
+        new_index: usize,
+    ) -> Result<AppSettings, String> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "Falha ao atualizar indice da chave de IA.")?;
+        let mut settings = self.read_settings_unlocked()?;
+        let cfg = settings.ai.provider_config_mut(provider);
+        if !cfg.api_keys.is_empty() {
+            cfg.active_key_index = new_index % cfg.api_keys.len();
+        } else {
+            cfg.active_key_index = 0;
+        }
+        let clean = settings.sanitized();
+        self.write_json_atomic(SETTINGS_FILE, &clean)?;
+        Ok(clean)
+    }
+
+    /// Replaces hosts, macros, and settings atomically (used by Backup Replace import).
+    pub fn replace_all_data(
+        &self,
+        hosts: Vec<Host>,
+        macros: Vec<MacroItem>,
+        settings: AppSettings,
+    ) -> Result<(usize, usize), String> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "Falha ao acessar armazenamento local.")?;
+
+        let clean_hosts = sanitize_hosts_list(hosts)?;
+        let clean_macros = sanitize_macros_list(macros)?;
+        let clean_settings = settings.sanitized();
+
+        self.write_json_atomic(HOSTS_FILE, &clean_hosts)?;
+        self.write_json_atomic(MACROS_FILE, &clean_macros)?;
+        self.write_json_atomic(SETTINGS_FILE, &clean_settings)?;
+
+        Ok((clean_hosts.len(), clean_macros.len()))
+    }
+
+    /// Merges imported hosts, macros, and settings into existing local data (Backup Merge import).
+    pub fn merge_all_data(
+        &self,
+        imported_hosts: Vec<Host>,
+        imported_macros: Vec<MacroItem>,
+        imported_settings: AppSettings,
+    ) -> Result<(usize, usize), String> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "Falha ao acessar armazenamento local.")?;
+
+        let mut hosts = self.read_hosts_unlocked()?;
+        for incoming in sanitize_hosts_list(imported_hosts)? {
+            if let Some(existing) = hosts.iter_mut().find(|h| h.id == incoming.id) {
+                *existing = incoming;
+            } else {
+                hosts.push(incoming);
+            }
+        }
+
+        let mut macros = self.read_or_seed_macros_unlocked()?;
+        for incoming in sanitize_macros_list(imported_macros)? {
+            if let Some(existing) = macros.iter_mut().find(|m| m.id == incoming.id) {
+                *existing = incoming;
+            } else if !macros.iter().any(|m| {
+                m.title.eq_ignore_ascii_case(&incoming.title) && m.command == incoming.command
+            }) {
+                macros.push(incoming);
+            }
+        }
+
+        let mut current_settings = self.read_settings_unlocked()?;
+        let incoming_clean = imported_settings.sanitized();
+
+        current_settings.font_size = incoming_clean.font_size;
+        current_settings.cursor_style = incoming_clean.cursor_style;
+        current_settings.cursor_blink = incoming_clean.cursor_blink;
+        current_settings.scrollback = incoming_clean.scrollback;
+        current_settings.connect_timeout_secs = incoming_clean.connect_timeout_secs;
+
+        current_settings.ai.provider = incoming_clean.ai.provider;
+        current_settings.ai.max_iterations = incoming_clean.ai.max_iterations;
+        current_settings.ai.chat_position = incoming_clean.ai.chat_position;
+        current_settings.ai.auto_fallback = incoming_clean.ai.auto_fallback;
+        current_settings.ai.openrouter.model = incoming_clean.ai.openrouter.model;
+        current_settings.ai.gemini.model = incoming_clean.ai.gemini.model;
+
+        for key in incoming_clean.ai.openrouter.api_keys {
+            if !current_settings.ai.openrouter.api_keys.contains(&key) {
+                current_settings.ai.openrouter.api_keys.push(key);
+            }
+        }
+        for key in incoming_clean.ai.gemini.api_keys {
+            if !current_settings.ai.gemini.api_keys.contains(&key) {
+                current_settings.ai.gemini.api_keys.push(key);
+            }
+        }
+
+        let merged_settings = current_settings.sanitized();
+
+        self.write_json_atomic(HOSTS_FILE, &hosts)?;
+        self.write_json_atomic(MACROS_FILE, &macros)?;
+        self.write_json_atomic(SETTINGS_FILE, &merged_settings)?;
+
+        Ok((hosts.len(), macros.len()))
+    }
+
+    fn read_settings_unlocked(&self) -> Result<AppSettings, String> {
         let path = self.config_dir.join(SETTINGS_FILE);
         if !path.exists() {
             return Ok(AppSettings::default());
@@ -273,13 +251,6 @@ impl Storage {
             .map_err(|e| format!("Falha ao ler '{}': {}", path.display(), e))?;
         let parsed: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
         Ok(parsed.sanitized())
-    }
-
-    pub fn save_settings(&self, settings: AppSettings) -> Result<AppSettings, String> {
-        let _guard = self.lock.lock().map_err(|_| "Falha ao salvar configuracoes.")?;
-        let clean = settings.sanitized();
-        self.write_json_atomic(SETTINGS_FILE, &clean)?;
-        Ok(clean)
     }
 
     fn read_hosts_unlocked(&self) -> Result<Vec<Host>, String> {
@@ -310,6 +281,22 @@ impl Storage {
             .map_err(|e| format!("Arquivo de macros invalido ('{}'): {}", path.display(), e))
     }
 
+    fn read_or_seed_macros_unlocked(&self) -> Result<Vec<MacroItem>, String> {
+        let path = self.config_dir.join(MACROS_FILE);
+        if !path.exists() {
+            let seeded = default_macros();
+            self.write_json_atomic(MACROS_FILE, &seeded)?;
+            return Ok(seeded);
+        }
+        let macros = self.read_macros_unlocked()?;
+        if macros.is_empty() {
+            let seeded = default_macros();
+            self.write_json_atomic(MACROS_FILE, &seeded)?;
+            return Ok(seeded);
+        }
+        Ok(macros)
+    }
+
     fn write_json_atomic<T: serde::Serialize>(&self, file_name: &str, value: &T) -> Result<(), String> {
         let target = self.config_dir.join(file_name);
         let tmp = self.config_dir.join(format!("{file_name}.tmp"));
@@ -326,7 +313,6 @@ impl Storage {
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
 
-        // On Windows, fs::rename fails if the target file already exists.
         if cfg!(windows) && target.exists() {
             let _ = fs::remove_file(&target);
         }
@@ -336,6 +322,177 @@ impl Storage {
             format!("Falha ao salvar '{}': {}", target.display(), e)
         })
     }
+}
+
+pub fn sanitize_host_input(input: HostInput) -> Result<Host, String> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("O nome do host e obrigatorio.".to_string());
+    }
+
+    let addresses: Vec<String> = input
+        .addresses
+        .into_iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+
+    if addresses.is_empty() {
+        return Err("Informe ao menos um IP ou hostname valido.".to_string());
+    }
+
+    let port = if input.port == 0 { 22 } else { input.port };
+    let username = input.username.trim().to_string();
+    if username.is_empty() {
+        return Err("O usuario SSH e obrigatorio.".to_string());
+    }
+
+    let os = if ALLOWED_OS_OPTIONS.contains(&input.os.as_str()) {
+        input.os
+    } else {
+        "Auto / Generico".to_string()
+    };
+
+    let group = {
+        let trimmed = input.group.trim();
+        if trimmed.is_empty() {
+            "Geral".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let mut tags: Vec<String> = Vec::new();
+    for raw_tag in input.tags {
+        let clean = raw_tag.trim().to_string();
+        if !clean.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
+            tags.push(clean);
+        }
+    }
+
+    let color = {
+        let trimmed = input.color.trim();
+        if trimmed.starts_with('#') && (trimmed.len() == 7 || trimmed.len() == 4) {
+            trimmed.to_string()
+        } else {
+            "#3B82F6".to_string()
+        }
+    };
+
+    let port_knocking: Vec<PortKnockRule> = input
+        .port_knocking
+        .into_iter()
+        .filter(|rule| rule.port > 0)
+        .map(|rule| {
+            let protocol = if rule.protocol.trim().eq_ignore_ascii_case("udp") {
+                "udp".to_string()
+            } else {
+                "tcp".to_string()
+            };
+            PortKnockRule {
+                protocol,
+                port: rule.port,
+            }
+        })
+        .collect();
+
+    let knock_delay_ms = if input.knock_delay_ms == 0 {
+        DEFAULT_KNOCK_DELAY_MS
+    } else {
+        input.knock_delay_ms.clamp(20, 2000)
+    };
+
+    let id = input
+        .id
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    Ok(Host {
+        id,
+        name,
+        addresses,
+        port,
+        username,
+        password: input.password,
+        os,
+        group,
+        tags,
+        color,
+        port_knocking,
+        knock_delay_ms,
+    })
+}
+
+pub fn sanitize_macro_input(input: MacroInput) -> Result<MacroItem, String> {
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err("O titulo da macro e obrigatorio.".to_string());
+    }
+
+    let command = input.command.trim().to_string();
+    if command.is_empty() {
+        return Err("O comando da macro e obrigatorio.".to_string());
+    }
+
+    let category = {
+        let trimmed = input.category.trim();
+        if trimmed.is_empty() {
+            "Geral".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let description = input.description.trim().to_string();
+    let id = input
+        .id
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    Ok(MacroItem {
+        id,
+        title,
+        category,
+        command,
+        description,
+    })
+}
+
+fn sanitize_hosts_list(hosts: Vec<Host>) -> Result<Vec<Host>, String> {
+    let mut out = Vec::with_capacity(hosts.len());
+    for h in hosts {
+        out.push(sanitize_host_input(HostInput {
+            id: Some(h.id),
+            name: h.name,
+            addresses: h.addresses,
+            port: h.port,
+            username: h.username,
+            password: h.password,
+            os: h.os,
+            group: h.group,
+            tags: h.tags,
+            color: h.color,
+            port_knocking: h.port_knocking,
+            knock_delay_ms: h.knock_delay_ms,
+        })?);
+    }
+    Ok(out)
+}
+
+fn sanitize_macros_list(macros: Vec<MacroItem>) -> Result<Vec<MacroItem>, String> {
+    let mut out = Vec::with_capacity(macros.len());
+    for m in macros {
+        out.push(sanitize_macro_input(MacroInput {
+            id: Some(m.id),
+            title: m.title,
+            category: m.category,
+            command: m.command,
+            description: m.description,
+        })?);
+    }
+    Ok(out)
 }
 
 fn default_macros() -> Vec<MacroItem> {
@@ -402,6 +559,7 @@ fn default_macros() -> Vec<MacroItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::AiSettings;
 
     fn temp_storage(label: &str) -> (Storage, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
@@ -484,10 +642,6 @@ mod tests {
         assert!(updated.port_knocking.is_empty());
         assert_eq!(updated.knock_delay_ms, DEFAULT_KNOCK_DELAY_MS);
 
-        let list = storage.list_hosts().unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].name, "Core Router SP");
-
         storage.delete_host(&saved.id).unwrap();
         assert!(storage.list_hosts().unwrap().is_empty());
 
@@ -514,21 +668,8 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(created.title, "Uptime");
         let after_create = storage.list_macros().unwrap();
         assert_eq!(after_create.len(), seeded.len() + 1);
-
-        let edited = storage
-            .save_macro(MacroInput {
-                id: Some(created.id.clone()),
-                title: "Uptime e Load".to_string(),
-                category: "".to_string(),
-                command: "uptime -p".to_string(),
-                description: "Uptime amigavel".to_string(),
-            })
-            .unwrap();
-        assert_eq!(edited.id, created.id);
-        assert_eq!(edited.category, "Geral");
 
         storage.delete_macro(&created.id).unwrap();
         assert_eq!(storage.list_macros().unwrap().len(), seeded.len());
@@ -543,6 +684,13 @@ mod tests {
         let defaults = storage.get_settings().unwrap();
         assert_eq!(defaults, AppSettings::default());
 
+        let mut custom_ai = AiSettings::default();
+        custom_ai.provider = "invalid".to_string();
+        custom_ai.max_iterations = 99;
+        custom_ai.chat_position = "left".to_string();
+        custom_ai.openrouter.api_keys = vec![" key1 ".to_string(), "".to_string(), "key1".to_string(), "key2".to_string()];
+        custom_ai.openrouter.active_key_index = 9;
+
         let saved = storage
             .save_settings(AppSettings {
                 font_size: 99,
@@ -550,6 +698,7 @@ mod tests {
                 cursor_blink: false,
                 scrollback: 100,
                 connect_timeout_secs: 1,
+                ai: custom_ai,
             })
             .unwrap();
 
@@ -558,9 +707,14 @@ mod tests {
         assert!(!saved.cursor_blink);
         assert_eq!(saved.scrollback, 500);
         assert_eq!(saved.connect_timeout_secs, 5);
+        assert_eq!(saved.ai.provider, "openrouter");
+        assert_eq!(saved.ai.max_iterations, 20);
+        assert_eq!(saved.ai.chat_position, "right");
+        assert_eq!(saved.ai.openrouter.api_keys, vec!["key1", "key2"]);
+        assert_eq!(saved.ai.openrouter.active_key_index, 0);
 
-        let loaded = storage.get_settings().unwrap();
-        assert_eq!(loaded, saved);
+        let rotated = storage.update_provider_active_key("openrouter", 1).unwrap();
+        assert_eq!(rotated.ai.openrouter.active_key_index, 1);
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -1,6 +1,7 @@
 import "./styles/main.css";
 
 import {
+  checkForUpdates,
   checkHostsStatus,
   deleteHost,
   deleteMacro,
@@ -11,6 +12,7 @@ import {
   listHosts,
   listMacros,
   minimizeWindow,
+  onAiChatEvent,
   onSshData,
   onSshStatus,
   onWindowResized,
@@ -31,6 +33,7 @@ import type {
   MacroItem,
   PanelTogglesState,
   SidePanelKey,
+  UpdateInfo,
 } from "./types";
 import { openAboutModal } from "./ui/aboutModal";
 import { openConfigModal } from "./ui/configModal";
@@ -39,6 +42,7 @@ import { HostsView } from "./ui/hostsView";
 import { confirmDialog, escapeHtml, setModalClosedCallback, showToast } from "./ui/modal";
 import { openMultiExecModal } from "./ui/multiExecModal";
 import { TerminalView } from "./ui/terminalView";
+import { openUpdateModal } from "./ui/updateModal";
 
 const DEFAULT_SETTINGS: AppSettings = {
   fontSize: 14,
@@ -46,6 +50,22 @@ const DEFAULT_SETTINGS: AppSettings = {
   cursorBlink: true,
   scrollback: 5000,
   connectTimeoutSecs: 15,
+  ai: {
+    provider: "openrouter",
+    openrouter: {
+      apiKeys: [],
+      activeKeyIndex: 0,
+      model: "openai/gpt-4o-mini",
+    },
+    gemini: {
+      apiKeys: [],
+      activeKeyIndex: 0,
+      model: "gemini-2.5-flash",
+    },
+    maxIterations: 6,
+    chatPosition: "right",
+    autoFallback: true,
+  },
 };
 
 class AppController {
@@ -57,9 +77,10 @@ class AppController {
     os: "",
     arch: "",
   };
-  private settings: AppSettings = { ...DEFAULT_SETTINGS };
+  private settings: AppSettings = structuredClone(DEFAULT_SETTINGS);
   private hosts: Host[] = [];
   private macros: MacroItem[] = [];
+  private availableUpdate: UpdateInfo | null = null;
   private activeView: ActiveView = "hosts";
   private panelToggles: PanelTogglesState = {
     ai: false,
@@ -78,6 +99,8 @@ class AppController {
   private navTerminalBtn!: HTMLButtonElement;
   private navTerminalBadge!: HTMLElement;
   private panelButtons!: Record<SidePanelKey, HTMLButtonElement>;
+  private updateBtn!: HTMLButtonElement;
+  private updateBtnLabel!: HTMLElement;
   private aboutVersionBadge!: HTMLElement;
   private maxBtn!: HTMLButtonElement;
 
@@ -101,6 +124,8 @@ class AppController {
       onStateChange: () => this.syncTopBarState(),
       onGoToHosts: () => this.switchView("hosts"),
       onRequestClosePanel: (panel) => this.togglePanel(panel, false),
+      onOpenAiConfig: () => this.openSettingsModal("ai"),
+      onAiKeyRotated: () => void this.reloadSettingsSilently(),
       onSaveMacro: (input) => this.handleSaveMacro(input),
       onDeleteMacro: (macro) => this.handleDeleteMacro(macro),
     });
@@ -115,7 +140,7 @@ class AppController {
 
     const [info, settings, hosts, macros, maximized] = await Promise.all([
       getAppInfo().catch(() => this.appInfo),
-      getSettings().catch(() => ({ ...DEFAULT_SETTINGS })),
+      getSettings().catch(() => structuredClone(DEFAULT_SETTINGS)),
       listHosts().catch(() => [] as Host[]),
       listMacros().catch(() => [] as MacroItem[]),
       isWindowMaximized().catch(() => false),
@@ -134,14 +159,16 @@ class AppController {
     this.terminalView.applySettings(this.settings);
     this.syncTopBarState();
 
-    // Automatically check TCP online status and latency on initial load
+    // Non-blocking background tasks: TCP host status probe + GitHub Release update check
     if (this.hosts.length > 0) {
       void this.refreshHostsStatus();
     }
+    void this.runBackgroundUpdateCheck();
 
     await Promise.all([
       onSshData((ev) => this.terminalView.handleDataEvent(ev)),
       onSshStatus((ev) => this.terminalView.handleStatusEvent(ev)),
+      onAiChatEvent((ev) => this.terminalView.handleAiChatEvent(ev)),
       onWindowResized(() => {
         void isWindowMaximized()
           .then((isMax) => {
@@ -222,6 +249,17 @@ class AppController {
           <div class="topbar__drag-spacer"></div>
 
           <div class="topbar__right">
+            <button
+              type="button"
+              class="nav-pill nav-pill--update"
+              id="btn-update-available"
+              title="Nova versao disponivel"
+              hidden
+            >
+              <span class="nav-pill__icon">${icons.update}</span>
+              <span id="btn-update-label">v0.0.0</span>
+            </button>
+
             <div class="pill-group">
               <button type="button" class="nav-pill" id="btn-config" title="Configuracoes">
                 <span class="nav-pill__icon">${icons.config}</span>
@@ -260,6 +298,8 @@ class AppController {
     this.navHostsBtn = this.root.querySelector<HTMLButtonElement>("#nav-hosts")!;
     this.navTerminalBtn = this.root.querySelector<HTMLButtonElement>("#nav-terminal")!;
     this.navTerminalBadge = this.root.querySelector<HTMLElement>("#nav-terminal-badge")!;
+    this.updateBtn = this.root.querySelector<HTMLButtonElement>("#btn-update-available")!;
+    this.updateBtnLabel = this.root.querySelector<HTMLElement>("#btn-update-label")!;
     this.aboutVersionBadge = this.root.querySelector<HTMLElement>("#about-version-badge")!;
     this.maxBtn = this.root.querySelector<HTMLButtonElement>("#win-maximize")!;
 
@@ -296,17 +336,14 @@ class AppController {
       });
     });
 
+    this.updateBtn.addEventListener("click", () => {
+      if (this.availableUpdate) {
+        openUpdateModal(this.availableUpdate);
+      }
+    });
+
     this.root.querySelector<HTMLButtonElement>("#btn-config")!.addEventListener("click", () => {
-      openConfigModal({
-        settings: this.settings,
-        appInfo: this.appInfo,
-        onSave: async (updated) => {
-          const saved = await saveSettings(updated);
-          this.settings = saved;
-          this.terminalView.applySettings(saved);
-          showToast("Configuracoes salvas com sucesso.", "success");
-        },
-      });
+      this.openSettingsModal("terminal");
     });
 
     this.root.querySelector<HTMLButtonElement>("#btn-about")!.addEventListener("click", () => {
@@ -327,6 +364,63 @@ class AppController {
     this.root.querySelector<HTMLButtonElement>("#win-close")!.addEventListener("click", () => {
       void this.handleWindowClose();
     });
+  }
+
+  private openSettingsModal(initialTab: "terminal" | "ai" | "backup"): void {
+    openConfigModal({
+      settings: this.settings,
+      appInfo: this.appInfo,
+      initialTab,
+      onSave: async (updated) => {
+        const saved = await saveSettings(updated);
+        this.settings = saved;
+        this.terminalView.applySettings(saved);
+        showToast("Configuracoes salvas com sucesso.", "success");
+      },
+      onDataImported: async () => {
+        await this.reloadAllDataAfterImport();
+      },
+    });
+  }
+
+  private async reloadSettingsSilently(): Promise<void> {
+    try {
+      const latest = await getSettings();
+      this.settings = latest;
+      this.terminalView.applySettings(latest);
+    } catch {
+      // Ignore silent refresh error
+    }
+  }
+
+  private async reloadAllDataAfterImport(): Promise<void> {
+    const [hosts, macros, settings] = await Promise.all([
+      listHosts().catch(() => this.hosts),
+      listMacros().catch(() => this.macros),
+      getSettings().catch(() => this.settings),
+    ]);
+    this.hosts = hosts;
+    this.macros = macros;
+    this.settings = settings;
+    this.hostsView.setHosts(this.hosts);
+    this.terminalView.setMacros(this.macros);
+    this.terminalView.applySettings(this.settings);
+    if (this.hosts.length > 0) {
+      void this.refreshHostsStatus();
+    }
+  }
+
+  private async runBackgroundUpdateCheck(): Promise<void> {
+    try {
+      const update = await checkForUpdates();
+      if (!update) return;
+      this.availableUpdate = update;
+      this.updateBtnLabel.textContent = `v${update.latestVersion}`;
+      this.updateBtn.title = `Nova versao disponivel: v${update.latestVersion} (atual v${update.currentVersion})`;
+      this.updateBtn.hidden = false;
+    } catch {
+      // Fail silently when offline or GitHub API is unreachable
+    }
   }
 
   private updateMaximizeButton(): void {

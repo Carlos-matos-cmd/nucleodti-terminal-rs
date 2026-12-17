@@ -1,17 +1,22 @@
+mod ai;
+mod backup;
 mod models;
 mod multi_exec;
 mod network;
 mod sftp;
 mod ssh;
 mod storage;
+mod updater;
 
 use std::collections::HashSet;
 
 use tauri::{AppHandle, Manager, State};
 
+use crate::ai::AiManager;
 use crate::models::{
-    AppInfo, AppSettings, Host, HostInput, HostStatusResult, MacroInput, MacroItem,
-    MultiExecHostResult, MultiExecRequest, SftpDirListing, SshConnectRequest,
+    AiChatRequest, AppInfo, AppSettings, BackupPreview, BackupSummary, Host, HostInput,
+    HostStatusResult, MacroInput, MacroItem, MultiExecHostResult, MultiExecRequest, SftpDirListing,
+    SshConnectRequest, UpdateInfo,
 };
 use crate::ssh::SshManager;
 use crate::storage::Storage;
@@ -130,7 +135,6 @@ async fn sftp_list_dir(
     let sftp_session = ssh.get_or_open_sftp(&session_id).await?;
     let res = sftp::list_dir(&sftp_session, path).await;
     if res.is_err() {
-        // If the remote channel died, reset cache so retry can open a fresh channel
         ssh.reset_sftp(&session_id).await;
     }
     res
@@ -209,7 +213,12 @@ async fn exec_multi_host(
     let ordered_hosts: Vec<Host> = request
         .host_ids
         .iter()
-        .filter_map(|id| all_hosts.iter().find(|h| &h.id == id && selected_ids.contains(&h.id)).cloned())
+        .filter_map(|id| {
+            all_hosts
+                .iter()
+                .find(|h| &h.id == id && selected_ids.contains(&h.id))
+                .cloned()
+        })
         .collect();
 
     if ordered_hosts.is_empty() {
@@ -230,15 +239,79 @@ async fn exec_multi_host(
     .await)
 }
 
+#[tauri::command]
+async fn ai_chat_send(
+    app: AppHandle,
+    storage: State<'_, Storage>,
+    ssh: State<'_, SshManager>,
+    ai_manager: State<'_, AiManager>,
+    request: AiChatRequest,
+) -> Result<(), String> {
+    ai_manager
+        .run_chat(app, storage.inner(), ssh.inner(), request)
+        .await
+}
+
+#[tauri::command]
+async fn ai_resolve_approval(
+    ai_manager: State<'_, AiManager>,
+    approval_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    ai_manager.resolve_approval(&approval_id, approved).await
+}
+
+#[tauri::command]
+fn export_backup(
+    app: AppHandle,
+    storage: State<'_, Storage>,
+    file_path: String,
+) -> Result<BackupSummary, String> {
+    let version = app.package_info().version.to_string();
+    backup::export_backup(storage.inner(), &version, &file_path)
+}
+
+#[tauri::command]
+fn preview_backup(file_path: String) -> Result<BackupPreview, String> {
+    backup::preview_backup(&file_path)
+}
+
+#[tauri::command]
+fn import_backup(
+    storage: State<'_, Storage>,
+    file_path: String,
+    mode: String,
+) -> Result<BackupSummary, String> {
+    backup::import_backup(storage.inner(), &file_path, &mode)
+}
+
+#[tauri::command]
+fn open_config_dir(storage: State<'_, Storage>) -> Result<(), String> {
+    backup::open_directory_in_os(storage.config_dir())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    backup::open_external_url(&url)
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Option<UpdateInfo> {
+    let current_version = app.package_info().version.to_string();
+    updater::check_latest_release(&current_version).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let storage = Storage::new().expect("Falha ao inicializar pasta .nucleodti-terminal");
     let ssh_manager = SshManager::new();
+    let ai_manager = AiManager::new();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(storage)
         .manage(ssh_manager)
+        .manage(ai_manager)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             list_hosts,
@@ -261,6 +334,14 @@ pub fn run() {
             sftp_rename,
             sftp_delete,
             exec_multi_host,
+            ai_chat_send,
+            ai_resolve_approval,
+            export_backup,
+            preview_backup,
+            import_backup,
+            open_config_dir,
+            open_external_url,
+            check_for_updates,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
