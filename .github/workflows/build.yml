@@ -1,0 +1,199 @@
+name: Build Portable Releases
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Versao opcional para publicar GitHub Release (ex: v0.1.0). Deixe vazio para gerar apenas Artifacts."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows Portable (nucleodti-terminal.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Sync release version (if provided)
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.release_version }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          $targetVersion = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $targetVersion = $env:INPUT_VERSION.Trim()
+          } elseif ($env:GITHUB_REF -like "refs/tags/v*") {
+            $targetVersion = $env:GITHUB_REF_NAME.Trim()
+          }
+          if ($targetVersion -ne "") {
+            node scripts/sync-version.mjs $targetVersion
+          }
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build portable Windows binary (no installer)
+        run: npx tauri build --no-bundle
+
+      - name: Stage Windows portable executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item -Force "src-tauri/target/release/nucleodti-terminal.exe" "release-artifacts/nucleodti-terminal.exe"
+          Get-Item "release-artifacts/nucleodti-terminal.exe" | Select-Object Name, Length
+
+      - name: Upload Windows portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nucleodti-terminal-windows
+          path: release-artifacts/nucleodti-terminal.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux Portable (NucleoDTI-Terminal.AppImage)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 and AppImage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2 \
+            file \
+            squashfs-tools
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Sync release version (if provided)
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.release_version }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          TARGET_VERSION=""
+          if [[ -n "${INPUT_VERSION// }" ]]; then
+            TARGET_VERSION="${INPUT_VERSION// }"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TARGET_VERSION="$GITHUB_REF_NAME"
+          fi
+          if [[ -n "$TARGET_VERSION" ]]; then
+            node scripts/sync-version.mjs "$TARGET_VERSION"
+          fi
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Linux AppImage and release binary
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx tauri build --bundles appimage
+
+      - name: Stage Linux portable AppImage and release binary
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          APPIMAGE_SRC=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name "*.AppImage" | head -n 1)
+          if [[ -z "$APPIMAGE_SRC" ]]; then
+            echo "Erro: AppImage nao encontrado em src-tauri/target/release/bundle/appimage"
+            exit 1
+          fi
+          cp "$APPIMAGE_SRC" release-artifacts/NucleoDTI-Terminal.AppImage
+          chmod +x release-artifacts/NucleoDTI-Terminal.AppImage
+          cp src-tauri/target/release/nucleodti-terminal release-artifacts/nucleodti-terminal-linux
+          chmod +x release-artifacts/nucleodti-terminal-linux
+          ls -lh release-artifacts/
+
+      - name: Upload Linux portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nucleodti-terminal-linux
+          path: |
+            release-artifacts/NucleoDTI-Terminal.AppImage
+            release-artifacts/nucleodti-terminal-linux
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_version != '')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download portable build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.release_version }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ -n "${INPUT_VERSION// }" ]]; then
+            TAG="${INPUT_VERSION// }"
+            [[ "$TAG" == v* ]] || TAG="v$TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          ls -lh dist-release/
+
+      - name: Create GitHub Release with portable binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: NucleoDTI Terminal ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist-release/nucleodti-terminal.exe
+            dist-release/NucleoDTI-Terminal.AppImage

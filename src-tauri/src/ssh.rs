@@ -1,0 +1,480 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
+use russh::keys::PublicKeyOrCertificate;
+use russh::{ChannelMsg, Disconnect};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{mpsc, Mutex};
+
+use crate::models::{SshConnectRequest, SshDataEvent, SshStatusEvent};
+
+pub const EVENT_SSH_DATA: &str = "ssh-data";
+pub const EVENT_SSH_STATUS: &str = "ssh-status";
+
+enum SessionCommand {
+    Input(Vec<u8>),
+    Resize { cols: u32, rows: u32 },
+    Close,
+}
+
+#[derive(Clone)]
+pub struct SshManager {
+    sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<SessionCommand>>>>,
+}
+
+impl Default for SshManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct ClientHandler {
+    app: AppHandle,
+    session_id: String,
+}
+
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    async fn auth_banner(
+        &mut self,
+        banner: &str,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !banner.is_empty() {
+            let normalized = banner.replace("\r\n", "\n").replace('\n', "\r\n");
+            emit_raw_bytes(&self.app, &self.session_id, normalized.as_bytes());
+        }
+        Ok(())
+    }
+}
+
+impl SshManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn connect(&self, app: AppHandle, req: SshConnectRequest) -> Result<(), String> {
+        let addresses: Vec<String> = req
+            .addresses
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+
+        if addresses.is_empty() {
+            return Err("Nenhum endereco IP ou hostname disponivel para conexao.".to_string());
+        }
+
+        let port = if req.port == 0 { 22 } else { req.port };
+        let cols = req.cols.max(20);
+        let rows = req.rows.max(5);
+        let timeout_secs = req.timeout_secs.unwrap_or(15).clamp(5, 120);
+        let session_id = req.session_id.clone();
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+
+        {
+            let mut guard = self.sessions.lock().await;
+            if let Some(prev) = guard.insert(session_id.clone(), cmd_tx) {
+                let _ = prev.send(SessionCommand::Close);
+            }
+        }
+
+        let sessions = Arc::clone(&self.sessions);
+
+        tokio::spawn(async move {
+            run_ssh_session(
+                app,
+                sessions,
+                session_id,
+                addresses,
+                port,
+                req.username,
+                req.password,
+                cols,
+                rows,
+                Duration::from_secs(timeout_secs),
+                cmd_rx,
+            )
+            .await;
+        });
+
+        Ok(())
+    }
+
+    pub async fn write_input(&self, session_id: &str, data: Vec<u8>) -> Result<(), String> {
+        let guard = self.sessions.lock().await;
+        if let Some(tx) = guard.get(session_id) {
+            tx.send(SessionCommand::Input(data))
+                .map_err(|_| "Sessao SSH encerrada.".to_string())?;
+            Ok(())
+        } else {
+            Err("Sessao SSH nao encontrada.".to_string())
+        }
+    }
+
+    pub async fn resize(&self, session_id: &str, cols: u32, rows: u32) -> Result<(), String> {
+        let guard = self.sessions.lock().await;
+        if let Some(tx) = guard.get(session_id) {
+            let _ = tx.send(SessionCommand::Resize {
+                cols: cols.max(20),
+                rows: rows.max(5),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn disconnect(&self, session_id: &str) -> Result<(), String> {
+        let mut guard = self.sessions.lock().await;
+        if let Some(tx) = guard.remove(session_id) {
+            let _ = tx.send(SessionCommand::Close);
+        }
+        Ok(())
+    }
+
+    pub async fn disconnect_all(&self) {
+        let mut guard = self.sessions.lock().await;
+        for (_, tx) in guard.drain() {
+            let _ = tx.send(SessionCommand::Close);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ssh_session(
+    app: AppHandle,
+    sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<SessionCommand>>>>,
+    session_id: String,
+    addresses: Vec<String>,
+    port: u16,
+    username: String,
+    password: String,
+    initial_cols: u32,
+    initial_rows: u32,
+    connect_timeout: Duration,
+    mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+) {
+    let mut latest_cols = initial_cols;
+    let mut latest_rows = initial_rows;
+
+    let mut connected_handle: Option<(String, client::Handle<ClientHandler>)> = None;
+    let mut last_error = String::from("Falha ao estabelecer conexao SSH.");
+
+    for (idx, addr) in addresses.iter().enumerate() {
+        let attempt_msg = if addresses.len() > 1 {
+            format!(
+                "Conectando a {}:{} (endereco {}/{})...",
+                addr,
+                port,
+                idx + 1,
+                addresses.len()
+            )
+        } else {
+            format!("Conectando a {}:{}...", addr, port)
+        };
+
+        emit_status(&app, &session_id, "connecting", &attempt_msg, Some(addr.clone()));
+        emit_terminal_notice(&app, &session_id, &attempt_msg);
+
+        let mut config = client::Config::default();
+        config.nodelay = true;
+        config.keepalive_interval = Some(Duration::from_secs(20));
+        config.keepalive_max = 3;
+        config.window_size = 2 * 1024 * 1024;
+        config.maximum_packet_size = 32_768;
+
+        let handler = ClientHandler {
+            app: app.clone(),
+            session_id: session_id.clone(),
+        };
+
+        let connect_fut = tokio::time::timeout(
+            connect_timeout,
+            client::connect(Arc::new(config), (addr.as_str(), port), handler),
+        );
+
+        let mut cancelled = false;
+        let connect_result = tokio::select! {
+            res = connect_fut => Some(res),
+            maybe_cmd = wait_for_cancel_or_resize(&mut cmd_rx, &mut latest_cols, &mut latest_rows) => {
+                if maybe_cmd {
+                    cancelled = true;
+                }
+                None
+            }
+        };
+
+        if cancelled {
+            cleanup_session(&sessions, &session_id).await;
+            emit_status(&app, &session_id, "disconnected", "Conexao cancelada.", None);
+            return;
+        }
+
+        match connect_result {
+            Some(Ok(Ok(handle))) => {
+                connected_handle = Some((addr.clone(), handle));
+                break;
+            }
+            Some(Ok(Err(err))) => {
+                last_error = format!("Erro SSH em {}:{}: {}", addr, port, err);
+                emit_terminal_error(&app, &session_id, &last_error);
+            }
+            Some(Err(_)) => {
+                last_error = format!(
+                    "Tempo esgotado ({}s) ao conectar em {}:{}.",
+                    connect_timeout.as_secs(),
+                    addr,
+                    port
+                );
+                emit_terminal_error(&app, &session_id, &last_error);
+            }
+            None => {
+                cleanup_session(&sessions, &session_id).await;
+                return;
+            }
+        }
+    }
+
+    let Some((connected_addr, mut handle)) = connected_handle else {
+        cleanup_session(&sessions, &session_id).await;
+        emit_status(&app, &session_id, "error", &last_error, None);
+        return;
+    };
+
+    emit_terminal_notice(
+        &app,
+        &session_id,
+        &format!("Autenticando usuario '{}' em {}:{}...", username, connected_addr, port),
+    );
+
+    match authenticate_session(&mut handle, &username, &password).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let msg = format!(
+                "Autenticacao recusada para '{}' em {}:{}. Verifique usuario e senha.",
+                username, connected_addr, port
+            );
+            emit_terminal_error(&app, &session_id, &msg);
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "Authentication failed", "pt-BR")
+                .await;
+            cleanup_session(&sessions, &session_id).await;
+            emit_status(&app, &session_id, "error", &msg, Some(connected_addr));
+            return;
+        }
+        Err(err) => {
+            let msg = format!("Erro durante autenticacao SSH: {}", err);
+            emit_terminal_error(&app, &session_id, &msg);
+            cleanup_session(&sessions, &session_id).await;
+            emit_status(&app, &session_id, "error", &msg, Some(connected_addr));
+            return;
+        }
+    }
+
+    let channel = match handle.channel_open_session().await {
+        Ok(ch) => ch,
+        Err(err) => {
+            let msg = format!("Falha ao abrir canal SSH: {}", err);
+            emit_terminal_error(&app, &session_id, &msg);
+            cleanup_session(&sessions, &session_id).await;
+            emit_status(&app, &session_id, "error", &msg, Some(connected_addr));
+            return;
+        }
+    };
+
+    if let Err(err) = channel
+        .request_pty(true, "xterm-256color", latest_cols, latest_rows, 0, 0, &[])
+        .await
+    {
+        let msg = format!("Falha ao solicitar PTY interativo: {}", err);
+        emit_terminal_error(&app, &session_id, &msg);
+        cleanup_session(&sessions, &session_id).await;
+        emit_status(&app, &session_id, "error", &msg, Some(connected_addr));
+        return;
+    }
+
+    if let Err(err) = channel.request_shell(true).await {
+        let msg = format!("Falha ao iniciar shell interativo: {}", err);
+        emit_terminal_error(&app, &session_id, &msg);
+        cleanup_session(&sessions, &session_id).await;
+        emit_status(&app, &session_id, "error", &msg, Some(connected_addr));
+        return;
+    }
+
+    emit_status(
+        &app,
+        &session_id,
+        "connected",
+        &format!("Conectado em {}:{}", connected_addr, port),
+        Some(connected_addr.clone()),
+    );
+
+    let (mut read_half, write_half) = channel.split();
+    let mut exit_reason = String::from("Sessao encerrada pelo host remoto.");
+
+    loop {
+        tokio::select! {
+            remote_msg = read_half.wait() => {
+                match remote_msg {
+                    Some(ChannelMsg::Data { data }) => {
+                        emit_raw_bytes(&app, &session_id, data.as_ref());
+                    }
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        emit_raw_bytes(&app, &session_id, data.as_ref());
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_reason = format!("Sessao encerrada (codigo de saida {}).", exit_status);
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            local_cmd = cmd_rx.recv() => {
+                match local_cmd {
+                    Some(SessionCommand::Input(bytes)) => {
+                        if !bytes.is_empty() && write_half.data_bytes(bytes).await.is_err() {
+                            exit_reason = String::from("Conexao perdida ao enviar dados.");
+                            break;
+                        }
+                    }
+                    Some(SessionCommand::Resize { cols, rows }) => {
+                        let _ = write_half.window_change(cols, rows, 0, 0).await;
+                    }
+                    Some(SessionCommand::Close) | None => {
+                        exit_reason = String::from("Sessao encerrada pelo usuario.");
+                        let _ = write_half.eof().await;
+                        let _ = write_half.close().await;
+                        let _ = handle
+                            .disconnect(Disconnect::ByApplication, "User closed tab", "pt-BR")
+                            .await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    emit_terminal_notice(&app, &session_id, &exit_reason);
+    cleanup_session(&sessions, &session_id).await;
+    emit_status(&app, &session_id, "disconnected", &exit_reason, Some(connected_addr));
+}
+
+async fn wait_for_cancel_or_resize(
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    latest_cols: &mut u32,
+    latest_rows: &mut u32,
+) -> bool {
+    loop {
+        match cmd_rx.recv().await {
+            Some(SessionCommand::Resize { cols, rows }) => {
+                *latest_cols = cols;
+                *latest_rows = rows;
+            }
+            Some(SessionCommand::Input(_)) => {}
+            Some(SessionCommand::Close) | None => return true,
+        }
+    }
+}
+
+async fn authenticate_session(
+    handle: &mut client::Handle<ClientHandler>,
+    username: &str,
+    password: &str,
+) -> Result<bool, russh::Error> {
+    if password.is_empty() {
+        if matches!(handle.authenticate_none(username).await?, AuthResult::Success) {
+            return Ok(true);
+        }
+    }
+
+    if matches!(
+        handle.authenticate_password(username, password).await?,
+        AuthResult::Success
+    ) {
+        return Ok(true);
+    }
+
+    // Fallback to keyboard-interactive (widely used by FortiOS, Palo Alto, ESXi, and PAM-backed Linux hosts).
+    let mut response = handle
+        .authenticate_keyboard_interactive_start(username, None)
+        .await?;
+
+    for _ in 0..4 {
+        match response {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let answers = prompts
+                    .iter()
+                    .map(|_| password.to_string())
+                    .collect::<Vec<_>>();
+                response = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await?;
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+async fn cleanup_session(
+    sessions: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<SessionCommand>>>>,
+    session_id: &str,
+) {
+    let mut guard = sessions.lock().await;
+    guard.remove(session_id);
+}
+
+fn emit_raw_bytes(app: &AppHandle, session_id: &str, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let payload = SshDataEvent {
+        session_id: session_id.to_string(),
+        data_b64: BASE64.encode(bytes),
+    };
+    let _ = app.emit(EVENT_SSH_DATA, payload);
+}
+
+fn emit_terminal_notice(app: &AppHandle, session_id: &str, message: &str) {
+    let line = format!("\x1b[38;2;148;163;184m[NucleoDTI] {}\x1b[0m\r\n", message);
+    emit_raw_bytes(app, session_id, line.as_bytes());
+}
+
+fn emit_terminal_error(app: &AppHandle, session_id: &str, message: &str) {
+    let line = format!("\x1b[38;2;248;113;113m[NucleoDTI] {}\x1b[0m\r\n", message);
+    emit_raw_bytes(app, session_id, line.as_bytes());
+}
+
+fn emit_status(
+    app: &AppHandle,
+    session_id: &str,
+    status: &str,
+    message: &str,
+    address: Option<String>,
+) {
+    let payload = SshStatusEvent {
+        session_id: session_id.to_string(),
+        status: status.to_string(),
+        message: message.to_string(),
+        address,
+    };
+    let _ = app.emit(EVENT_SSH_STATUS, payload);
+}
