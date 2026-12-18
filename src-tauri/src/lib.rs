@@ -128,6 +128,12 @@ async fn ssh_disconnect(ssh: State<'_, SshManager>, session_id: String) -> Resul
 }
 
 #[tauri::command]
+async fn ssh_disconnect_all(ssh: State<'_, SshManager>) -> Result<(), String> {
+    ssh.disconnect_all().await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn sftp_list_dir(
     ssh: State<'_, SshManager>,
     session_id: String,
@@ -357,6 +363,7 @@ pub fn run() {
             ssh_write,
             ssh_resize,
             ssh_disconnect,
+            ssh_disconnect_all,
             sftp_list_dir,
             sftp_upload_file,
             sftp_download_file,

@@ -7,7 +7,7 @@ import {
   type KnockProtocol,
   type PortKnockRule,
 } from "../types";
-import { escapeHtml, notifyModalClosed } from "./modal";
+import { escapeHtml, makeModalResizable, notifyModalClosed } from "./modal";
 
 export interface HostModalOptions {
   host?: Host;
@@ -419,8 +419,12 @@ export function openHostModal(options: HostModalOptions): void {
     });
   };
 
+  let modalResizer: ReturnType<typeof makeModalResizable> | null = null;
+
   const closeModal = () => {
     window.removeEventListener("keydown", onKeyDown, true);
+    modalResizer?.cleanup();
+    modalResizer = null;
     backdrop.remove();
     notifyModalClosed();
   };
@@ -530,7 +534,7 @@ export function openHostModal(options: HostModalOptions): void {
   });
 
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop && !saving) {
+    if (event.target === backdrop && !saving && !modalResizer?.isRecentlyResized()) {
       closeModal();
       return;
     }
@@ -630,6 +634,13 @@ export function openHostModal(options: HostModalOptions): void {
   renderKnockRules();
   window.addEventListener("keydown", onKeyDown, true);
   document.body.appendChild(backdrop);
+  modalResizer = makeModalResizable(form, {
+    storageKey: "host",
+    minWidth: 560,
+    minHeight: 460,
+    maxWidthVw: 95,
+    maxHeightVh: 92,
+  });
 
   form.querySelector<HTMLInputElement>("#host-name")?.focus();
 }

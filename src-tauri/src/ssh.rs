@@ -243,13 +243,18 @@ impl SshManager {
         }
     }
 
-    /// Executes a non-interactive diagnostic command on the already-authenticated SSH session.
+    /// Executes a non-interactive diagnostic command on the already-authenticated SSH session,
+    /// capturing stdout/stderr/exit code reliably while mirroring the command and live output
+    /// into the active session's xterm.js terminal.
     pub async fn exec_command(
         &self,
+        app: &AppHandle,
         session_id: &str,
         command: &str,
         timeout_secs: u64,
     ) -> Result<(Option<u32>, String), String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let handle_slot = {
             let guard = self.sessions.lock().await;
             let entry = guard
@@ -268,8 +273,16 @@ impl SshManager {
 
         let timeout = Duration::from_secs(timeout_secs.clamp(5, 90));
         let cmd_owned = command.replace("\r\n", "\n");
+        let ended_with_newline = Arc::new(AtomicBool::new(true));
 
-        tokio::time::timeout(timeout, async move {
+        let banner = format_ai_command_banner(&cmd_owned);
+        emit_raw_bytes(app, session_id, banner.as_bytes());
+
+        let app_for_stream = app.clone();
+        let sid_for_stream = session_id.to_string();
+        let nl_flag = Arc::clone(&ended_with_newline);
+
+        let run_result = tokio::time::timeout(timeout, async move {
             let mut channel = ssh_handle
                 .channel_open_session()
                 .await
@@ -284,21 +297,32 @@ impl SshManager {
             let mut output: Vec<u8> = Vec::new();
             let mut truncated = false;
             let mut exit_code: Option<u32> = None;
+            let mut stdout_normalizer = TerminalCrlfNormalizer::default();
+            let mut stderr_normalizer = TerminalCrlfNormalizer::default();
 
             while let Some(msg) = channel.wait().await {
                 match msg {
-                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        if output.len() < MAX_OUTPUT_BYTES {
-                            let remaining = MAX_OUTPUT_BYTES - output.len();
-                            let slice = data.as_ref();
-                            if slice.len() <= remaining {
-                                output.extend_from_slice(slice);
+                    ChannelMsg::Data { data } => {
+                        let slice = data.as_ref();
+                        append_capped_output(&mut output, slice, MAX_OUTPUT_BYTES, &mut truncated);
+                        if !slice.is_empty() {
+                            nl_flag.store(slice.ends_with(b"\n"), Ordering::Relaxed);
+                            let normalized = stdout_normalizer.normalize_chunk(slice);
+                            emit_raw_bytes(&app_for_stream, &sid_for_stream, &normalized);
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, ext } => {
+                        let slice = data.as_ref();
+                        append_capped_output(&mut output, slice, MAX_OUTPUT_BYTES, &mut truncated);
+                        if !slice.is_empty() {
+                            nl_flag.store(slice.ends_with(b"\n"), Ordering::Relaxed);
+                            let normalized = stderr_normalizer.normalize_chunk(slice);
+                            if ext == 1 {
+                                let styled = wrap_stderr_chunk(&normalized);
+                                emit_raw_bytes(&app_for_stream, &sid_for_stream, &styled);
                             } else {
-                                output.extend_from_slice(&slice[..remaining]);
-                                truncated = true;
+                                emit_raw_bytes(&app_for_stream, &sid_for_stream, &normalized);
                             }
-                        } else {
-                            truncated = true;
                         }
                     }
                     ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
@@ -312,11 +336,118 @@ impl SshManager {
             if truncated {
                 text.push_str("\n...[saida truncada em 32 KB]");
             }
-            Ok((exit_code, text))
+            Ok::<(Option<u32>, String), String>((exit_code, text))
         })
-        .await
-        .map_err(|_| format!("Tempo limite de {}s excedido ao executar comando.", timeout.as_secs()))?
+        .await;
+
+        let ended_nl = ended_with_newline.load(Ordering::Relaxed);
+        match run_result {
+            Ok(Ok((exit_code, text))) => {
+                let footer = format_ai_command_footer(exit_code, ended_nl);
+                emit_raw_bytes(app, session_id, footer.as_bytes());
+                Ok((exit_code, text))
+            }
+            Ok(Err(err)) => {
+                let err_line = format_ai_command_error(&err, ended_nl);
+                emit_raw_bytes(app, session_id, err_line.as_bytes());
+                Err(err)
+            }
+            Err(_) => {
+                let err = format!(
+                    "Tempo limite de {}s excedido ao executar comando.",
+                    timeout.as_secs()
+                );
+                let err_line = format_ai_command_error(&err, ended_nl);
+                emit_raw_bytes(app, session_id, err_line.as_bytes());
+                Err(err)
+            }
+        }
     }
+}
+
+#[derive(Default)]
+struct TerminalCrlfNormalizer {
+    prev_was_cr: bool,
+}
+
+impl TerminalCrlfNormalizer {
+    fn normalize_chunk(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + 8);
+        for &b in bytes {
+            if b == b'\n' {
+                if !self.prev_was_cr {
+                    out.push(b'\r');
+                }
+                out.push(b'\n');
+                self.prev_was_cr = false;
+            } else if b == b'\r' {
+                out.push(b'\r');
+                self.prev_was_cr = true;
+            } else {
+                out.push(b);
+                self.prev_was_cr = false;
+            }
+        }
+        out
+    }
+}
+
+fn append_capped_output(
+    output: &mut Vec<u8>,
+    slice: &[u8],
+    max_bytes: usize,
+    truncated: &mut bool,
+) {
+    if output.len() < max_bytes {
+        let remaining = max_bytes - output.len();
+        if slice.len() <= remaining {
+            output.extend_from_slice(slice);
+        } else {
+            output.extend_from_slice(&slice[..remaining]);
+            *truncated = true;
+        }
+    } else {
+        *truncated = true;
+    }
+}
+
+fn wrap_stderr_chunk(normalized: &[u8]) -> Vec<u8> {
+    let mut styled = Vec::with_capacity(normalized.len() + 24);
+    styled.extend_from_slice(b"\x1b[38;2;248;113;113m");
+    styled.extend_from_slice(normalized);
+    styled.extend_from_slice(b"\x1b[0m");
+    styled
+}
+
+fn format_ai_command_banner(command: &str) -> String {
+    let display_cmd = command.replace("\r\n", "\n").replace('\n', "\r\n");
+    format!("\r\n\x1b[1;38;2;56;189;248m[IA] $ {}\x1b[0m\r\n", display_cmd)
+}
+
+fn format_ai_command_footer(exit_code: Option<u32>, ended_with_newline: bool) -> String {
+    let prefix = if ended_with_newline { "" } else { "\r\n" };
+    match exit_code {
+        Some(0) => format!(
+            "{}\x1b[38;2;158;206;106m[IA] ✓ Concluido (exit 0)\x1b[0m\r\n",
+            prefix
+        ),
+        Some(code) => format!(
+            "{}\x1b[38;2;248;113;113m[IA] ✗ Finalizado (exit {})\x1b[0m\r\n",
+            prefix, code
+        ),
+        None => format!(
+            "{}\x1b[38;2;148;163;184m[IA] ✓ Concluido\x1b[0m\r\n",
+            prefix
+        ),
+    }
+}
+
+fn format_ai_command_error(err: &str, ended_with_newline: bool) -> String {
+    let prefix = if ended_with_newline { "" } else { "\r\n" };
+    format!(
+        "{}\x1b[38;2;248;113;113m[IA] ✗ Erro: {}\x1b[0m\r\n",
+        prefix, err
+    )
 }
 
 async fn close_cached_sftp(slot: &Arc<Mutex<Option<Arc<SftpSession>>>>) {
@@ -689,4 +820,45 @@ fn emit_status(
         address,
     };
     let _ = app.emit(EVENT_SSH_STATUS, payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crlf_normalizer_handles_lf_crlf_and_split_chunks() {
+        let mut norm = TerminalCrlfNormalizer::default();
+        assert_eq!(norm.normalize_chunk(b"line1\nline2\r\n"), b"line1\r\nline2\r\n");
+
+        let mut split = TerminalCrlfNormalizer::default();
+        let mut combined = split.normalize_chunk(b"part1\r");
+        combined.extend_from_slice(&split.normalize_chunk(b"\npart2\n"));
+        assert_eq!(combined, b"part1\r\npart2\r\n");
+
+        let mut progress = TerminalCrlfNormalizer::default();
+        let mut p = progress.normalize_chunk(b"50%\r");
+        p.extend_from_slice(&progress.normalize_chunk(b"100%\n"));
+        assert_eq!(p, b"50%\r100%\r\n");
+    }
+
+    #[test]
+    fn ai_terminal_banner_and_footer_format_cleanly() {
+        let banner = format_ai_command_banner("uname -a");
+        assert!(banner.starts_with("\r\n\x1b["));
+        assert!(banner.contains("[IA] $ uname -a"));
+        assert!(banner.ends_with("\x1b[0m\r\n"));
+
+        let ok_footer = format_ai_command_footer(Some(0), true);
+        assert!(!ok_footer.starts_with("\r\n"));
+        assert!(ok_footer.contains("exit 0"));
+
+        let err_footer = format_ai_command_footer(Some(127), false);
+        assert!(err_footer.starts_with("\r\n"));
+        assert!(err_footer.contains("exit 127"));
+
+        let err_msg = format_ai_command_error("timeout", false);
+        assert!(err_msg.starts_with("\r\n"));
+        assert!(err_msg.contains("timeout"));
+    }
 }

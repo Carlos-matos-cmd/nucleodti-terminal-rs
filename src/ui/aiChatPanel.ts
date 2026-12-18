@@ -10,11 +10,13 @@ type ChatFeedItem =
   | { kind: "error"; content: string }
   | {
       kind: "tool";
+      id: string;
       command: string;
       reason: string;
       status: "running" | "done" | "blocked";
       output?: string;
       exitCode?: number | null;
+      expanded?: boolean;
     };
 
 interface SessionChatState {
@@ -32,6 +34,7 @@ export interface AiChatPanelCallbacks {
   onClose: () => void;
   onOpenAiConfig: () => void;
   onKeyRotated: () => void;
+  onRunInTerminal: (command: string) => void;
 }
 
 function generateId(prefix: string): string {
@@ -42,7 +45,7 @@ function generateId(prefix: string): string {
 }
 
 /**
- * Lightweight, XSS-safe markdown formatter supporting fenced code blocks with Copy buttons,
+ * Lightweight, XSS-safe markdown formatter supporting fenced code blocks with Copy & Run buttons,
  * inline code, bold text, and line breaks.
  */
 function renderSafeMarkdown(raw: string): string {
@@ -67,11 +70,17 @@ function renderSafeMarkdown(raw: string): string {
     parts.push(`
       <div class="chat-code-block">
         <div class="chat-code-block__bar">
-          <span>${escapeHtml(lang)}</span>
-          <button type="button" class="btn btn--xs btn--subtle" data-copy-code="${escapeHtml(code)}" title="Copiar comando">
-            <span class="btn__icon">${icons.copy}</span>
-            <span>Copiar</span>
-          </button>
+          <span class="chat-code-block__lang">${escapeHtml(lang)}</span>
+          <div class="chat-code-block__actions">
+            <button type="button" class="chat-tool-btn chat-tool-btn--run" data-run-terminal="${escapeHtml(code)}" title="Enviar comando direto para o terminal SSH">
+              <span class="chat-tool-btn__icon">${icons.terminal}</span>
+              <span>Rodar</span>
+            </button>
+            <button type="button" class="chat-tool-btn" data-copy-code="${escapeHtml(code)}" title="Copiar comando">
+              <span class="chat-tool-btn__icon">${icons.copy}</span>
+              <span>Copiar</span>
+            </button>
+          </div>
         </div>
         <pre><code>${escapeHtml(code)}</code></pre>
       </div>
@@ -190,6 +199,7 @@ export class AiChatPanel {
   private providerMetaEl!: HTMLElement;
   private readOnlyInput!: HTMLInputElement;
   private messagesEl!: HTMLElement;
+  private composerFormEl!: HTMLFormElement;
   private composerInput!: HTMLTextAreaElement;
   private sendBtn!: HTMLButtonElement;
   private footerDotEl!: HTMLElement;
@@ -214,6 +224,28 @@ export class AiChatPanel {
       if (state) return state.readOnly;
     }
     return Boolean(this.aiSettings.defaultReadOnlyMode);
+  }
+
+  private autoResizeComposer(): void {
+    const ta = this.composerInput;
+    if (!ta) return;
+
+    const style = window.getComputedStyle(ta);
+    const lineHeight = Number.parseFloat(style.lineHeight) || 18;
+    const paddingY =
+      (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
+    const borderY =
+      (Number.parseFloat(style.borderTopWidth) || 0) +
+      (Number.parseFloat(style.borderBottomWidth) || 0);
+
+    const minHeight = Math.max(36, Math.ceil(lineHeight + paddingY + borderY));
+    const maxHeight = Math.ceil(lineHeight * 4 + paddingY + borderY);
+
+    ta.style.height = "auto";
+    const measured = ta.scrollHeight + borderY;
+    const clamped = Math.min(maxHeight, Math.max(minHeight, measured));
+    ta.style.height = `${clamped}px`;
+    ta.style.overflowY = measured > maxHeight + 1 ? "auto" : "hidden";
   }
 
   private mount(): void {
@@ -251,8 +283,8 @@ export class AiChatPanel {
         <textarea
           id="ai-chat-input"
           class="input ai-chat-textarea"
-          rows="2"
-          placeholder="Pergunte algo ou peca diagnostico para este host... (Enter envia)"
+          rows="1"
+          placeholder="Pergunte a IA... (Enter envia)"
         ></textarea>
         <button type="submit" class="btn btn--primary ai-send-btn" id="btn-ai-send" title="Enviar mensagem">
           <span class="btn__icon">${icons.send}</span>
@@ -270,6 +302,7 @@ export class AiChatPanel {
     this.providerMetaEl = this.rootEl.querySelector<HTMLElement>("#ai-chat-provider")!;
     this.readOnlyInput = this.rootEl.querySelector<HTMLInputElement>("#ai-readonly-checkbox")!;
     this.messagesEl = this.rootEl.querySelector<HTMLElement>("#ai-chat-messages")!;
+    this.composerFormEl = this.rootEl.querySelector<HTMLFormElement>("#ai-chat-form")!;
     this.composerInput = this.rootEl.querySelector<HTMLTextAreaElement>("#ai-chat-input")!;
     this.sendBtn = this.rootEl.querySelector<HTMLButtonElement>("#btn-ai-send")!;
     this.footerDotEl = this.rootEl.querySelector<HTMLElement>("#ai-footer-dot")!;
@@ -311,6 +344,10 @@ export class AiChatPanel {
       this.renderMessages();
     });
 
+    this.composerInput.addEventListener("input", () => {
+      this.autoResizeComposer();
+    });
+
     this.composerInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
@@ -318,10 +355,19 @@ export class AiChatPanel {
       }
     });
 
-    this.rootEl.querySelector<HTMLFormElement>("#ai-chat-form")!.addEventListener("submit", (event) => {
+    this.composerFormEl.addEventListener("submit", (event) => {
       event.preventDefault();
       void this.submitMessage();
     });
+
+    if (typeof ResizeObserver !== "undefined") {
+      const composerObserver = new ResizeObserver(() => {
+        if (this.visible) {
+          this.autoResizeComposer();
+        }
+      });
+      composerObserver.observe(this.composerFormEl);
+    }
 
     this.messagesEl.addEventListener("click", (event) => {
       const target = event.target as HTMLElement;
@@ -332,6 +378,26 @@ export class AiChatPanel {
           ?.writeText(copyBtn.dataset.copyCode)
           .then(() => showToast("Comando copiado para a area de transferencia.", "success"))
           .catch(() => showToast("Nao foi possivel copiar.", "error"));
+        return;
+      }
+
+      const runBtn = target.closest<HTMLButtonElement>("[data-run-terminal]");
+      if (runBtn && runBtn.dataset.runTerminal !== undefined) {
+        this.callbacks.onRunInTerminal(runBtn.dataset.runTerminal);
+        return;
+      }
+
+      const toggleOutputBtn = target.closest<HTMLButtonElement>("[data-toggle-tool-output]");
+      if (toggleOutputBtn?.dataset.toggleToolOutput && this.currentSessionId) {
+        const state = this.states.get(this.currentSessionId);
+        const toolId = toggleOutputBtn.dataset.toggleToolOutput;
+        const item = state?.items.find((it) => it.kind === "tool" && it.id === toolId);
+        if (item && item.kind === "tool") {
+          item.expanded = !item.expanded;
+          const prevScrollTop = this.messagesEl.scrollTop;
+          this.renderMessages(false);
+          this.messagesEl.scrollTop = prevScrollTop;
+        }
         return;
       }
 
@@ -352,6 +418,7 @@ export class AiChatPanel {
     this.syncHeader();
     if (this.visible) {
       this.renderMessages();
+      requestAnimationFrame(() => this.autoResizeComposer());
     }
   }
 
@@ -373,6 +440,7 @@ export class AiChatPanel {
     this.ensureState(sessionId);
     this.syncHeader();
     this.renderMessages();
+    requestAnimationFrame(() => this.autoResizeComposer());
   }
 
   public removeSession(sessionId: string): void {
@@ -472,6 +540,7 @@ export class AiChatPanel {
     }
 
     this.composerInput.value = "";
+    this.autoResizeComposer();
     state.items.push({ kind: "user", content: text });
     state.history.push({ role: "user", content: text });
     state.busy = true;
@@ -519,9 +588,11 @@ export class AiChatPanel {
     } else if (event.kind === "tool_start" && event.command) {
       state.items.push({
         kind: "tool",
+        id: generateId("tool"),
         command: event.command,
         reason: event.reason || "",
         status: "running",
+        expanded: false,
       });
     } else if (event.kind === "tool_result" && event.command) {
       const runningTool = [...state.items]
@@ -534,20 +605,24 @@ export class AiChatPanel {
       } else {
         state.items.push({
           kind: "tool",
+          id: generateId("tool"),
           command: event.command,
           reason: event.reason || "",
           status: "done",
           output: event.output || "(Sem saida)",
           exitCode: event.exitCode ?? null,
+          expanded: false,
         });
       }
     } else if (event.kind === "tool_blocked" && event.command) {
       state.items.push({
         kind: "tool",
+        id: generateId("tool"),
         command: event.command,
         reason: event.reason || "",
         status: "blocked",
         output: event.message || "Bloqueado pelo usuario pela trava de seguranca.",
+        expanded: false,
       });
     } else if (event.kind === "approval_required" && event.approvalId && event.command) {
       const approvalId = event.approvalId;
@@ -659,21 +734,61 @@ export class AiChatPanel {
                 ? `<span class="badge badge--success badge--compact">Concluido</span>`
                 : `<span class="badge badge--error badge--compact">Exit ${item.exitCode}</span>`;
 
+        const hasOutput = Boolean(item.output);
+        const isExpanded = Boolean(item.expanded);
+
         return `
           <div class="chat-tool-card chat-tool-card--${item.status}">
             <div class="chat-tool-card__header">
               <code class="chat-tool-card__cmd">$ ${escapeHtml(item.command)}</code>
-              <div class="chat-tool-card__actions">
+              <div class="chat-tool-card__status">
                 ${statusBadge}
-                <button type="button" class="icon-btn icon-btn--xs" data-copy-code="${escapeHtml(item.command)}" title="Copiar comando">${icons.copy}</button>
               </div>
             </div>
             ${item.reason ? `<div class="chat-tool-card__reason">${escapeHtml(item.reason)}</div>` : ""}
             ${
-              item.output
-                ? `<pre class="chat-tool-card__output"><code>${escapeHtml(item.output)}</code></pre>`
+              hasOutput
+                ? `<pre class="chat-tool-card__output ${isExpanded ? "is-expanded" : ""}"><code>${escapeHtml(item.output || "")}</code></pre>`
                 : ""
             }
+            <div class="chat-tool-card__footer">
+              <div class="chat-tool-card__footer-left">
+                ${
+                  hasOutput
+                    ? `<button
+                        type="button"
+                        class="chat-tool-btn"
+                        data-toggle-tool-output="${escapeHtml(item.id)}"
+                        aria-expanded="${isExpanded ? "true" : "false"}"
+                        title="${isExpanded ? "Recolher saida" : "Expandir para ver toda a saida"}"
+                      >
+                        <span class="chat-tool-btn__icon">${isExpanded ? icons.chevronUp : icons.chevronDown}</span>
+                        <span>${isExpanded ? "Recolher" : "Expandir saida"}</span>
+                      </button>`
+                    : ""
+                }
+              </div>
+              <div class="chat-tool-card__footer-right">
+                <button
+                  type="button"
+                  class="chat-tool-btn chat-tool-btn--run"
+                  data-run-terminal="${escapeHtml(item.command)}"
+                  title="Enviar este comando direto para o terminal SSH interativo"
+                >
+                  <span class="chat-tool-btn__icon">${icons.terminal}</span>
+                  <span>Rodar no terminal</span>
+                </button>
+                <button
+                  type="button"
+                  class="chat-tool-btn"
+                  data-copy-code="${escapeHtml(item.command)}"
+                  title="Copiar comando"
+                >
+                  <span class="chat-tool-btn__icon">${icons.copy}</span>
+                  <span>Copiar</span>
+                </button>
+              </div>
+            </div>
           </div>
         `;
       })

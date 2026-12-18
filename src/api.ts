@@ -112,6 +112,11 @@ export async function sshDisconnect(sessionId: string): Promise<void> {
   return invoke<void>("ssh_disconnect", { sessionId });
 }
 
+export async function sshDisconnectAll(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("ssh_disconnect_all");
+}
+
 export async function sftpListDir(sessionId: string, path?: string): Promise<SftpDirListing> {
   return invoke<SftpDirListing>("sftp_list_dir", {
     sessionId,

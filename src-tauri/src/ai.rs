@@ -486,7 +486,7 @@ impl AiManager {
                             );
 
                             let tool_output_text = match ssh
-                                .exec_command(&req.session_id, &command, 20)
+                                .exec_command(&app, &req.session_id, &command, 20)
                                 .await
                             {
                                 Ok((exit_code, out)) => {

@@ -7,6 +7,7 @@ import {
   decodeBase64ToBytes,
   sshConnect,
   sshDisconnect,
+  sshDisconnectAll,
   sshResize,
   sshWriteText,
 } from "../api";
@@ -28,6 +29,69 @@ import { AiChatPanel } from "./aiChatPanel";
 import { MacrosPanel } from "./macrosPanel";
 import { confirmDialog, escapeHtml, showToast } from "./modal";
 import { SftpPanel } from "./sftpPanel";
+
+const PANEL_SIZES_STORAGE_KEY = "nucleodti:layout:panelSizes:v1";
+
+interface PanelSizesState {
+  filesWidth: number;
+  macrosWidth: number;
+  aiRightWidth: number;
+  aiBottomHeight: number;
+  rightStackRatio: number;
+}
+
+const DEFAULT_PANEL_SIZES: PanelSizesState = {
+  filesWidth: 280,
+  macrosWidth: 280,
+  aiRightWidth: 380,
+  aiBottomHeight: 280,
+  rightStackRatio: 0.45,
+};
+
+function clampVal(val: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.min(max, Math.max(min, val));
+}
+
+function loadPanelSizes(): PanelSizesState {
+  try {
+    const raw = localStorage.getItem(PANEL_SIZES_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_PANEL_SIZES };
+    const parsed = JSON.parse(raw) as Partial<PanelSizesState>;
+    return {
+      filesWidth:
+        typeof parsed.filesWidth === "number" && Number.isFinite(parsed.filesWidth)
+          ? parsed.filesWidth
+          : DEFAULT_PANEL_SIZES.filesWidth,
+      macrosWidth:
+        typeof parsed.macrosWidth === "number" && Number.isFinite(parsed.macrosWidth)
+          ? parsed.macrosWidth
+          : DEFAULT_PANEL_SIZES.macrosWidth,
+      aiRightWidth:
+        typeof parsed.aiRightWidth === "number" && Number.isFinite(parsed.aiRightWidth)
+          ? parsed.aiRightWidth
+          : DEFAULT_PANEL_SIZES.aiRightWidth,
+      aiBottomHeight:
+        typeof parsed.aiBottomHeight === "number" && Number.isFinite(parsed.aiBottomHeight)
+          ? parsed.aiBottomHeight
+          : DEFAULT_PANEL_SIZES.aiBottomHeight,
+      rightStackRatio:
+        typeof parsed.rightStackRatio === "number" && Number.isFinite(parsed.rightStackRatio)
+          ? clampVal(parsed.rightStackRatio, 0.2, 0.8)
+          : DEFAULT_PANEL_SIZES.rightStackRatio,
+    };
+  } catch {
+    return { ...DEFAULT_PANEL_SIZES };
+  }
+}
+
+function savePanelSizes(sizes: PanelSizesState): void {
+  try {
+    localStorage.setItem(PANEL_SIZES_STORAGE_KEY, JSON.stringify(sizes));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 const TOKYO_NIGHT_THEME = {
   background: "#0B1120",
@@ -96,10 +160,14 @@ export class TerminalView {
   private tabs: TerminalTab[] = [];
   private activeTabId: string | null = null;
   private panelToggles: PanelTogglesState = { ai: false, files: false, macros: false };
+  private panelSizes: PanelSizesState = loadPanelSizes();
   private visible = false;
+  private suppressNextTabClick = false;
 
   private tabStripEl!: HTMLElement;
   private tabMetaEl!: HTMLElement;
+  private workspaceEl!: HTMLElement;
+  private centerColEl!: HTMLElement;
   private stageEl!: HTMLElement;
   private panesEl!: HTMLElement;
   private emptyEl!: HTMLElement;
@@ -108,6 +176,11 @@ export class TerminalView {
   private macrosPanelEl!: HTMLElement;
   private aiRightSlotEl!: HTMLElement;
   private aiBottomSlotEl!: HTMLElement;
+
+  private splitterFilesEl!: HTMLElement;
+  private splitterAiBottomEl!: HTMLElement;
+  private splitterRightEl!: HTMLElement;
+  private splitterRightStackEl!: HTMLElement;
 
   private sftpPanel!: SftpPanel;
   private macrosPanel!: MacrosPanel;
@@ -131,10 +204,11 @@ export class TerminalView {
           <div class="terminal-tabs-meta" id="terminal-tabs-meta"></div>
         </div>
 
-        <div class="terminal-workspace">
+        <div class="terminal-workspace" id="terminal-workspace">
           <aside class="side-panel side-panel--left" id="panel-sftp" hidden></aside>
+          <div class="panel-splitter panel-splitter--vertical" id="splitter-files" role="separator" aria-orientation="vertical" title="Arraste para redimensionar Arquivos" hidden></div>
 
-          <div class="terminal-center-col">
+          <div class="terminal-center-col" id="terminal-center-col">
             <div class="terminal-stage" id="terminal-stage">
               <div class="terminal-empty" id="terminal-empty">
                 <div class="empty-state">
@@ -152,11 +226,14 @@ export class TerminalView {
               <div class="terminal-panes" id="terminal-panes" hidden></div>
             </div>
 
+            <div class="panel-splitter panel-splitter--horizontal" id="splitter-ai-bottom" role="separator" aria-orientation="horizontal" title="Arraste para redimensionar Chat IA" hidden></div>
             <aside class="side-panel side-panel--bottom" id="panel-ai-bottom" hidden></aside>
           </div>
 
+          <div class="panel-splitter panel-splitter--vertical" id="splitter-right" role="separator" aria-orientation="vertical" title="Arraste para redimensionar painel lateral" hidden></div>
           <div class="side-dock-right" id="side-dock-right" hidden>
             <aside class="side-panel side-panel--right" id="panel-macros" hidden></aside>
+            <div class="panel-splitter panel-splitter--horizontal" id="splitter-right-stack" role="separator" aria-orientation="horizontal" title="Arraste para ajustar divisao entre Macros e Chat IA" hidden></div>
             <aside class="side-panel side-panel--right" id="panel-ai-right" hidden></aside>
           </div>
         </div>
@@ -165,6 +242,8 @@ export class TerminalView {
 
     this.tabStripEl = this.container.querySelector<HTMLElement>("#terminal-tabs-strip")!;
     this.tabMetaEl = this.container.querySelector<HTMLElement>("#terminal-tabs-meta")!;
+    this.workspaceEl = this.container.querySelector<HTMLElement>("#terminal-workspace")!;
+    this.centerColEl = this.container.querySelector<HTMLElement>("#terminal-center-col")!;
     this.stageEl = this.container.querySelector<HTMLElement>("#terminal-stage")!;
     this.panesEl = this.container.querySelector<HTMLElement>("#terminal-panes")!;
     this.emptyEl = this.container.querySelector<HTMLElement>("#terminal-empty")!;
@@ -174,6 +253,11 @@ export class TerminalView {
     this.aiRightSlotEl = this.container.querySelector<HTMLElement>("#panel-ai-right")!;
     this.aiBottomSlotEl = this.container.querySelector<HTMLElement>("#panel-ai-bottom")!;
 
+    this.splitterFilesEl = this.container.querySelector<HTMLElement>("#splitter-files")!;
+    this.splitterAiBottomEl = this.container.querySelector<HTMLElement>("#splitter-ai-bottom")!;
+    this.splitterRightEl = this.container.querySelector<HTMLElement>("#splitter-right")!;
+    this.splitterRightStackEl = this.container.querySelector<HTMLElement>("#splitter-right-stack")!;
+
     this.sftpPanel = new SftpPanel(this.filesPanelEl, {
       onClose: () => this.callbacks.onRequestClosePanel("files"),
       onRestoreTerminalFocus: () => this.focusActiveTerminal(),
@@ -181,7 +265,7 @@ export class TerminalView {
 
     this.macrosPanel = new MacrosPanel(this.macrosPanelEl, {
       onSendCommand: (command, sendEnter) => {
-        this.sendMacroToActiveTerminal(command, sendEnter);
+        this.sendCommandToActiveTerminal(command, sendEnter);
       },
       onSaveMacro: (input) => this.callbacks.onSaveMacro(input),
       onDeleteMacro: (macro) => this.callbacks.onDeleteMacro(macro),
@@ -192,6 +276,9 @@ export class TerminalView {
       onClose: () => this.callbacks.onRequestClosePanel("ai"),
       onOpenAiConfig: () => this.callbacks.onOpenAiConfig(),
       onKeyRotated: () => this.callbacks.onAiKeyRotated(),
+      onRunInTerminal: (command) => {
+        this.sendCommandToActiveTerminal(command, true);
+      },
     });
 
     this.container.querySelector<HTMLButtonElement>("#btn-go-hosts")!.addEventListener("click", () => {
@@ -199,6 +286,13 @@ export class TerminalView {
     });
 
     this.tabStripEl.addEventListener("click", (event) => {
+      if (this.suppressNextTabClick) {
+        this.suppressNextTabClick = false;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+
       const target = event.target as HTMLElement;
       const closeBtn = target.closest<HTMLButtonElement>("[data-close-tab]");
       if (closeBtn?.dataset.closeTab) {
@@ -222,10 +316,18 @@ export class TerminalView {
       }
     });
 
+    this.setupTabDragReordering();
+    this.setupPanelSplitters();
+
     this.tabMetaEl.addEventListener("click", (event) => {
-      const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-reconnect-tab]");
-      if (btn?.dataset.reconnectTab) {
-        void this.reconnectTab(btn.dataset.reconnectTab);
+      const target = event.target as HTMLElement;
+      const reconnectBtn = target.closest<HTMLButtonElement>("[data-reconnect-tab]");
+      if (reconnectBtn?.dataset.reconnectTab) {
+        void this.reconnectTab(reconnectBtn.dataset.reconnectTab);
+        return;
+      }
+      if (target.closest('[data-close-all-tabs="true"]')) {
+        void this.requestCloseAllTabs();
       }
     });
 
@@ -240,6 +342,13 @@ export class TerminalView {
       this.scheduleFit();
     });
     this.resizeObserver.observe(this.stageEl);
+
+    window.addEventListener("resize", () => {
+      if (this.visible) {
+        this.applyPanelSizes();
+        this.scheduleFit(false);
+      }
+    });
   }
 
   public getTabCount(): number {
@@ -462,7 +571,7 @@ export class TerminalView {
     }
   }
 
-  private sendMacroToActiveTerminal(command: string, sendEnter: boolean): void {
+  private sendCommandToActiveTerminal(command: string, sendEnter: boolean): void {
     const active = this.getActiveTab();
     if (!active || active.status !== "connected") {
       showToast("Nenhuma sessao SSH ativa para enviar o comando.", "info");
@@ -525,12 +634,76 @@ export class TerminalView {
     this.removeTab(sessionId);
   }
 
-  public async disconnectAllSessions(): Promise<void> {
-    await Promise.all(
-      this.tabs
-        .filter((t) => t.status === "connected" || t.status === "connecting")
-        .map((t) => sshDisconnect(t.id).catch(() => {})),
+  public async requestCloseAllTabs(): Promise<void> {
+    const total = this.tabs.length;
+    if (total === 0) return;
+
+    const activeCount = this.getActiveSessionCount();
+    const namesPreview = this.tabs
+      .slice(0, 4)
+      .map((t) => t.host.name)
+      .join(", ");
+    const extraSuffix = total > 4 ? ` (+${total - 4})` : "";
+
+    const message =
+      total === 1
+        ? `1 conexao SSH sera encerrada e a aba sera fechada. Deseja continuar?`
+        : `${total} conexoes SSH serao encerradas e todas as abas serao fechadas. Deseja continuar?`;
+
+    const detail =
+      activeCount > 0
+        ? `${activeCount} sessao(oes) ativa(s) de ${total}: ${namesPreview}${extraSuffix}`
+        : `${total} aba(s): ${namesPreview}${extraSuffix}`;
+
+    const confirmed = await confirmDialog({
+      title: "Fechar todas as conexoes?",
+      message,
+      detail,
+      confirmLabel: "Fechar todas",
+      cancelLabel: "Cancelar",
+      variant: "danger",
+    });
+
+    if (!confirmed) {
+      this.focusActiveTerminal();
+      return;
+    }
+
+    await this.disconnectAllSessions();
+
+    const tabsToRemove = [...this.tabs];
+    this.tabs = [];
+    this.activeTabId = null;
+
+    for (const tab of tabsToRemove) {
+      tab.term.dispose();
+      tab.paneEl.remove();
+      this.sftpPanel.removeSession(tab.id);
+      this.aiChatPanel.removeSession(tab.id);
+    }
+
+    this.updateVisibilityContainers();
+    this.renderTabsBar();
+    this.syncSidePanels();
+    this.callbacks.onStateChange();
+    showToast(
+      total === 1
+        ? "Conexao SSH encerrada."
+        : `${total} conexoes SSH encerradas e abas limpas.`,
+      "info",
     );
+  }
+
+  public async disconnectAllSessions(): Promise<void> {
+    try {
+      await sshDisconnectAll();
+    } catch {
+      await Promise.all(
+        this.tabs
+          .filter((t) => t.status === "connected" || t.status === "connecting")
+          .map((t) => sshDisconnect(t.id).catch(() => {})),
+      );
+    }
   }
 
   private removeTab(sessionId: string): void {
@@ -617,6 +790,13 @@ export class TerminalView {
     });
   }
 
+  private fitActiveTabNow(): void {
+    const tab = this.getActiveTab();
+    if (tab && this.visible) {
+      this.fitTab(tab, true);
+    }
+  }
+
   private fitTab(tab: TerminalTab, sendResize: boolean): void {
     if (tab.paneEl.hidden || tab.xtermHostEl.clientWidth === 0 || tab.xtermHostEl.clientHeight === 0) {
       return;
@@ -671,7 +851,7 @@ export class TerminalView {
             aria-selected="${isActive ? "true" : "false"}"
             data-tab-id="${escapeHtml(tab.id)}"
             style="--env-color: ${escapeHtml(tab.host.color || "#3B82F6")};"
-            title="${escapeHtml(tab.host.name)} — ${escapeHtml(statusTitle)}"
+            title="${escapeHtml(tab.host.name)} — ${escapeHtml(statusTitle)} (arraste para reordenar)"
           >
             <span class="term-tab__dot term-tab__dot--${tab.status}"></span>
             <span class="term-tab__label">${escapeHtml(tab.host.name)}</span>
@@ -707,7 +887,323 @@ export class TerminalView {
             </button>`
           : ""
       }
+      <button
+        type="button"
+        class="term-close-all-btn"
+        data-close-all-tabs="true"
+        title="Encerrar e fechar todas as conexoes SSH abertas"
+      >
+        <span class="term-close-all-btn__icon">${icons.closeAll}</span>
+        <span>Fechar todas</span>
+      </button>
     `;
+  }
+
+  private setupTabDragReordering(): void {
+    this.tabStripEl.addEventListener("pointerdown", (event: PointerEvent) => {
+      if (event.button !== 0 || this.tabs.length <= 1) return;
+      const target = event.target as HTMLElement;
+      if (target.closest("[data-close-tab]")) return;
+
+      const tabEl = target.closest<HTMLElement>("[data-tab-id]");
+      const tabId = tabEl?.dataset.tabId;
+      if (!tabEl || !tabId) return;
+
+      const fromIndex = this.tabs.findIndex((t) => t.id === tabId);
+      if (fromIndex === -1) return;
+
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const startScrollLeft = this.tabStripEl.scrollLeft;
+
+      let dragging = false;
+      let cancelled = false;
+      let dropIndex = fromIndex;
+      let indicatorEl: HTMLElement | null = null;
+
+      const updateDropPosition = (clientX: number) => {
+        const stripRect = this.tabStripEl.getBoundingClientRect();
+
+        // Gentle horizontal auto-scroll when dragging near strip edges
+        const edgeZone = 28;
+        if (clientX < stripRect.left + edgeZone) {
+          this.tabStripEl.scrollLeft -= 10;
+        } else if (clientX > stripRect.right - edgeZone) {
+          this.tabStripEl.scrollLeft += 10;
+        }
+
+        const scrollDelta = this.tabStripEl.scrollLeft - startScrollLeft;
+        tabEl.style.transform = `translateX(${Math.round(clientX - startX + scrollDelta)}px)`;
+
+        const pointerContentX = clientX - stripRect.left + this.tabStripEl.scrollLeft;
+        const tabEls = Array.from(this.tabStripEl.querySelectorAll<HTMLElement>(".term-tab"));
+        if (tabEls.length === 0) return;
+
+        let nextDropIndex = tabEls.length;
+        let indicatorX = tabEls[tabEls.length - 1].offsetLeft + tabEls[tabEls.length - 1].offsetWidth + 3;
+
+        for (let i = 0; i < tabEls.length; i += 1) {
+          const el = tabEls[i];
+          const mid = el.offsetLeft + el.offsetWidth / 2;
+          if (pointerContentX < mid) {
+            nextDropIndex = i;
+            if (i === 0) {
+              indicatorX = Math.max(0, el.offsetLeft - 3);
+            } else {
+              const prev = tabEls[i - 1];
+              indicatorX = (prev.offsetLeft + prev.offsetWidth + el.offsetLeft) / 2 - 1.5;
+            }
+            break;
+          }
+        }
+
+        dropIndex = nextDropIndex;
+        if (indicatorEl) {
+          const isNoOp = dropIndex === fromIndex || dropIndex === fromIndex + 1;
+          indicatorEl.hidden = isNoOp;
+          indicatorEl.style.left = `${Math.round(indicatorX)}px`;
+        }
+      };
+
+      const onPointerMove = (moveEv: PointerEvent) => {
+        const dx = moveEv.clientX - startX;
+        const dy = moveEv.clientY - startY;
+
+        if (!dragging) {
+          if (Math.abs(dx) < 6 && Math.hypot(dx, dy) < 8) {
+            return;
+          }
+          dragging = true;
+          this.suppressNextTabClick = true;
+          tabEl.classList.add("is-dragging");
+          this.tabStripEl.classList.add("is-reordering");
+          document.body.classList.add("is-dragging-tab");
+
+          indicatorEl = document.createElement("div");
+          indicatorEl.className = "term-tab-drop-indicator";
+          indicatorEl.hidden = true;
+          this.tabStripEl.appendChild(indicatorEl);
+        }
+
+        moveEv.preventDefault();
+        updateDropPosition(moveEv.clientX);
+      };
+
+      const onKeyDown = (keyEv: KeyboardEvent) => {
+        if (keyEv.key === "Escape" && dragging) {
+          keyEv.preventDefault();
+          cancelled = true;
+          finishDrag();
+        }
+      };
+
+      let finished = false;
+      const finishDrag = () => {
+        if (finished) return;
+        finished = true;
+
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", finishDrag);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("keydown", onKeyDown, true);
+
+        if (!dragging) {
+          return;
+        }
+
+        tabEl.classList.remove("is-dragging");
+        tabEl.style.transform = "";
+        this.tabStripEl.classList.remove("is-reordering");
+        document.body.classList.remove("is-dragging-tab");
+        indicatorEl?.remove();
+        indicatorEl = null;
+
+        if (!cancelled && dropIndex !== fromIndex && dropIndex !== fromIndex + 1) {
+          const targetIndex = dropIndex > fromIndex ? dropIndex - 1 : dropIndex;
+          const [moved] = this.tabs.splice(fromIndex, 1);
+          if (moved) {
+            this.tabs.splice(targetIndex, 0, moved);
+            this.renderTabsBar();
+          }
+        }
+
+        window.setTimeout(() => {
+          this.suppressNextTabClick = false;
+        }, 0);
+      };
+
+      const onCancel = () => {
+        cancelled = true;
+        finishDrag();
+      };
+
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", finishDrag);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("keydown", onKeyDown, true);
+    });
+  }
+
+  private setupPanelSplitters(): void {
+    const bindSplitter = (
+      splitterEl: HTMLElement,
+      orientation: "col" | "row",
+      onStart: (startEv: PointerEvent) => (ev: PointerEvent) => void,
+    ) => {
+      splitterEl.addEventListener("pointerdown", (event: PointerEvent) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+
+        const moveHandler = onStart(event);
+        splitterEl.classList.add("is-dragging");
+        document.body.classList.add(orientation === "col" ? "is-resizing-col" : "is-resizing-row");
+
+        try {
+          splitterEl.setPointerCapture(event.pointerId);
+        } catch {
+          // Ignore unsupported pointer capture
+        }
+
+        const onMove = (moveEv: PointerEvent) => {
+          moveEv.preventDefault();
+          moveHandler(moveEv);
+          this.scheduleFit(false);
+        };
+
+        let finished = false;
+        const onEnd = () => {
+          if (finished) return;
+          finished = true;
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onEnd);
+          window.removeEventListener("pointercancel", onEnd);
+          splitterEl.removeEventListener("lostpointercapture", onEnd);
+
+          splitterEl.classList.remove("is-dragging");
+          document.body.classList.remove("is-resizing-col", "is-resizing-row");
+          savePanelSizes(this.panelSizes);
+          this.fitActiveTabNow();
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onEnd);
+        window.addEventListener("pointercancel", onEnd);
+        splitterEl.addEventListener("lostpointercapture", onEnd);
+      });
+    };
+
+    // 1. Left SFTP panel splitter (vertical)
+    bindSplitter(this.splitterFilesEl, "col", (startEv) => {
+      const startX = startEv.clientX;
+      const startW = this.filesPanelEl.getBoundingClientRect().width;
+      const workspaceW = this.workspaceEl.getBoundingClientRect().width || window.innerWidth;
+      const rightW = this.rightDockEl.hidden ? 0 : this.rightDockEl.getBoundingClientRect().width;
+      const maxW = Math.min(Math.floor(workspaceW * 0.45), Math.max(210, workspaceW - rightW - 240));
+
+      return (ev: PointerEvent) => {
+        const nextW = Math.round(clampVal(startW + (ev.clientX - startX), 210, maxW));
+        this.panelSizes.filesWidth = nextW;
+        this.filesPanelEl.style.width = `${nextW}px`;
+      };
+    });
+
+    // 2. Bottom AI Chat splitter (horizontal)
+    bindSplitter(this.splitterAiBottomEl, "row", (startEv) => {
+      const startY = startEv.clientY;
+      const startH = this.aiBottomSlotEl.getBoundingClientRect().height;
+      const centerH = this.centerColEl.getBoundingClientRect().height || window.innerHeight - 90;
+      const maxByScreen = Math.floor(window.innerHeight * 0.7);
+      const maxH = Math.min(maxByScreen, Math.max(180, centerH - 120));
+
+      return (ev: PointerEvent) => {
+        const nextH = Math.round(clampVal(startH - (ev.clientY - startY), 180, maxH));
+        this.panelSizes.aiBottomHeight = nextH;
+        this.aiBottomSlotEl.style.height = `${nextH}px`;
+      };
+    });
+
+    // 3. Right dock splitter (vertical — Chat IA right and/or Macros)
+    bindSplitter(this.splitterRightEl, "col", (startEv) => {
+      const startX = startEv.clientX;
+      const startW = this.rightDockEl.getBoundingClientRect().width;
+      const workspaceW = this.workspaceEl.getBoundingClientRect().width || window.innerWidth;
+      const leftW = this.filesPanelEl.hidden ? 0 : this.filesPanelEl.getBoundingClientRect().width;
+      const aiInRight = !this.aiRightSlotEl.hidden;
+
+      const minW = aiInRight ? 280 : 220;
+      const maxByScreen = Math.floor(window.innerWidth * (aiInRight ? 0.65 : 0.45));
+      const maxW = Math.min(maxByScreen, Math.max(minW, workspaceW - leftW - 240));
+
+      return (ev: PointerEvent) => {
+        const nextW = Math.round(clampVal(startW - (ev.clientX - startX), minW, maxW));
+        if (aiInRight) {
+          this.panelSizes.aiRightWidth = nextW;
+        } else {
+          this.panelSizes.macrosWidth = nextW;
+        }
+        this.rightDockEl.style.width = `${nextW}px`;
+      };
+    });
+
+    // 4. Right stacked splitter (horizontal — between Macros and Chat IA right)
+    bindSplitter(this.splitterRightStackEl, "row", (startEv) => {
+      const dockH = Math.max(280, this.rightDockEl.getBoundingClientRect().height - 6);
+      const startY = startEv.clientY;
+      const startMacrosH = this.macrosPanelEl.getBoundingClientRect().height;
+      const minEach = Math.min(140, Math.floor(dockH * 0.3));
+
+      return (ev: PointerEvent) => {
+        const nextMacrosH = Math.round(
+          clampVal(startMacrosH + (ev.clientY - startY), minEach, Math.max(minEach, dockH - minEach)),
+        );
+        this.panelSizes.rightStackRatio = clampVal(nextMacrosH / dockH, 0.2, 0.8);
+        this.macrosPanelEl.style.flex = `0 0 ${nextMacrosH}px`;
+        this.aiRightSlotEl.style.flex = "1 1 0%";
+      };
+    });
+  }
+
+  private applyPanelSizes(): void {
+    const workspaceW = this.workspaceEl.getBoundingClientRect().width || window.innerWidth;
+    const centerH = this.centerColEl.getBoundingClientRect().height || window.innerHeight - 90;
+
+    const showFiles = !this.filesPanelEl.hidden;
+    const showRightDock = !this.rightDockEl.hidden;
+    const showAiRight = !this.aiRightSlotEl.hidden;
+    const showMacros = !this.macrosPanelEl.hidden;
+    const showAiBottom = !this.aiBottomSlotEl.hidden;
+
+    let appliedLeftW = 0;
+    if (showFiles) {
+      const maxFilesW = Math.min(Math.floor(workspaceW * 0.45), Math.max(210, workspaceW - 260));
+      appliedLeftW = Math.round(clampVal(this.panelSizes.filesWidth, 210, maxFilesW));
+      this.filesPanelEl.style.width = `${appliedLeftW}px`;
+    }
+
+    if (showRightDock) {
+      const minW = showAiRight ? 280 : 220;
+      const targetW = showAiRight ? this.panelSizes.aiRightWidth : this.panelSizes.macrosWidth;
+      const maxByScreen = Math.floor(window.innerWidth * (showAiRight ? 0.65 : 0.45));
+      const maxRightW = Math.min(maxByScreen, Math.max(minW, workspaceW - appliedLeftW - 240));
+      const appliedRightW = Math.round(clampVal(targetW, minW, maxRightW));
+      this.rightDockEl.style.width = `${appliedRightW}px`;
+
+      if (showMacros && showAiRight) {
+        const pct = Math.round(clampVal(this.panelSizes.rightStackRatio, 0.2, 0.8) * 100);
+        this.macrosPanelEl.style.flex = `0 0 ${pct}%`;
+        this.aiRightSlotEl.style.flex = "1 1 0%";
+      } else {
+        this.macrosPanelEl.style.flex = "";
+        this.aiRightSlotEl.style.flex = "";
+      }
+    }
+
+    if (showAiBottom) {
+      const maxByScreen = Math.floor(window.innerHeight * 0.7);
+      const maxBottomH = Math.min(maxByScreen, Math.max(180, centerH - 120));
+      const appliedBottomH = Math.round(clampVal(this.panelSizes.aiBottomHeight, 180, maxBottomH));
+      this.aiBottomSlotEl.style.height = `${appliedBottomH}px`;
+    }
   }
 
   private syncSidePanels(): void {
@@ -736,8 +1232,22 @@ export class TerminalView {
       targetSlot.appendChild(chatEl);
     }
 
-    this.aiBottomSlotEl.hidden = !(showAi && aiBottom);
-    this.aiRightSlotEl.hidden = !(showAi && !aiBottom);
+    const showAiBottom = showAi && aiBottom;
+    const showAiRight = showAi && !aiBottom;
+    const showRightDock = showMacros || showAiRight;
+    const isRightStacked = showMacros && showAiRight;
+
+    this.aiBottomSlotEl.hidden = !showAiBottom;
+    this.aiRightSlotEl.hidden = !showAiRight;
+    this.rightDockEl.hidden = !showRightDock;
+    this.rightDockEl.classList.toggle("is-stacked", isRightStacked);
+
+    this.splitterFilesEl.hidden = !showFiles;
+    this.splitterAiBottomEl.hidden = !showAiBottom;
+    this.splitterRightEl.hidden = !showRightDock;
+    this.splitterRightStackEl.hidden = !isRightStacked;
+
+    this.applyPanelSizes();
 
     this.aiChatPanel.setSession(
       active ? active.id : null,
@@ -745,10 +1255,5 @@ export class TerminalView {
       addr,
       showAi,
     );
-
-    const showAiRight = showAi && !aiBottom;
-    const showRightDock = showMacros || showAiRight;
-    this.rightDockEl.hidden = !showRightDock;
-    this.rightDockEl.classList.toggle("is-stacked", showMacros && showAiRight);
   }
 }

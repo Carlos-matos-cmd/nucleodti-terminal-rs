@@ -21,7 +21,7 @@ import type {
   PromptHostContext,
   ProviderModelInfo,
 } from "../types";
-import { escapeHtml, notifyModalClosed, showToast } from "./modal";
+import { escapeHtml, makeModalResizable, notifyModalClosed, showToast } from "./modal";
 
 export type ConfigTab = "terminal" | "ai" | "prompt" | "backup";
 
@@ -925,11 +925,15 @@ export function openConfigModal(options: ConfigModalOptions): void {
     }
   };
 
+  let modalResizer: ReturnType<typeof makeModalResizable> | null = null;
+
   const closeModal = () => {
     if (previewDebounce !== null) {
       window.clearTimeout(previewDebounce);
     }
     window.removeEventListener("keydown", onKeyDown, true);
+    modalResizer?.cleanup();
+    modalResizer = null;
     backdrop.remove();
     notifyModalClosed();
   };
@@ -1144,7 +1148,7 @@ export function openConfigModal(options: ConfigModalOptions): void {
   });
 
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop && !saving && !backupBusy) {
+    if (event.target === backdrop && !saving && !backupBusy && !modalResizer?.isRecentlyResized()) {
       closeModal();
       return;
     }
@@ -1242,4 +1246,11 @@ export function openConfigModal(options: ConfigModalOptions): void {
   }
   window.addEventListener("keydown", onKeyDown, true);
   document.body.appendChild(backdrop);
+  modalResizer = makeModalResizable(form, {
+    storageKey: "config",
+    minWidth: 560,
+    minHeight: 460,
+    maxWidthVw: 95,
+    maxHeightVh: 92,
+  });
 }
