@@ -224,6 +224,7 @@ impl Storage {
             incoming_clean.ai.require_destructive_confirmation;
         current_settings.ai.default_read_only_mode = incoming_clean.ai.default_read_only_mode;
         current_settings.ai.openrouter_auto_free = incoming_clean.ai.openrouter_auto_free;
+        current_settings.ai.show_ai_command_cards = incoming_clean.ai.show_ai_command_cards;
         current_settings.ai.openrouter.model = incoming_clean.ai.openrouter.model;
         current_settings.ai.gemini.model = incoming_clean.ai.gemini.model;
 
@@ -766,8 +767,9 @@ mod tests {
         assert!(loaded.ai.require_destructive_confirmation);
         assert!(!loaded.ai.default_read_only_mode);
         assert!(!loaded.ai.openrouter_auto_free);
+        assert!(!loaded.ai.show_ai_command_cards);
 
-        // Also verify a JSON containing prompt/security fields but missing openrouterAutoFree
+        // Also verify a JSON containing prompt/security fields but missing openrouterAutoFree & showAiCommandCards
         let without_autofree_json = r#"{
           "fontSize": 14,
           "cursorStyle": "bar",
@@ -800,6 +802,22 @@ mod tests {
         assert!(!loaded_v4.ai.require_destructive_confirmation);
         assert!(loaded_v4.ai.default_read_only_mode);
         assert!(!loaded_v4.ai.openrouter_auto_free);
+        assert!(!loaded_v4.ai.show_ai_command_cards);
+
+        // Also verify snake_case alias compatibility for show_ai_command_cards
+        let snake_alias_json = r#"{
+          "fontSize": 14,
+          "cursorStyle": "bar",
+          "cursorBlink": true,
+          "scrollback": 5000,
+          "connectTimeoutSecs": 15,
+          "ai": {
+            "show_ai_command_cards": true
+          }
+        }"#;
+        fs::write(dir.join(SETTINGS_FILE), snake_alias_json).unwrap();
+        let loaded_snake = storage.get_settings().unwrap();
+        assert!(loaded_snake.ai.show_ai_command_cards);
 
         // Also verify an even older settings.json with no "ai" object at all
         let ancient_json = r#"{
@@ -815,6 +833,7 @@ mod tests {
         assert!(loaded_ancient.ai.require_destructive_confirmation);
         assert!(!loaded_ancient.ai.default_read_only_mode);
         assert!(!loaded_ancient.ai.openrouter_auto_free);
+        assert!(!loaded_ancient.ai.show_ai_command_cards);
 
         let _ = fs::remove_dir_all(dir);
     }

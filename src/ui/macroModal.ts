@@ -1,6 +1,6 @@
 import { icons } from "../icons";
 import { MACRO_CATEGORIES, type MacroInput, type MacroItem } from "../types";
-import { escapeHtml, notifyModalClosed } from "./modal";
+import { escapeHtml, notifyModalClosed, setupModalWindow } from "./modal";
 
 export interface MacroModalOptions {
   macro?: MacroItem;
@@ -99,9 +99,12 @@ export function openMacroModal(options: MacroModalOptions): void {
   const form = backdrop.querySelector<HTMLFormElement>("#macro-form")!;
   const errorBox = backdrop.querySelector<HTMLElement>("#macro-form-error")!;
   const saveBtn = backdrop.querySelector<HTMLButtonElement>("#btn-save-macro")!;
+  let modalWindow: ReturnType<typeof setupModalWindow> | null = null;
 
   const closeModal = () => {
     window.removeEventListener("keydown", onKeyDown, true);
+    modalWindow?.cleanup();
+    modalWindow = null;
     backdrop.remove();
     notifyModalClosed();
   };
@@ -114,7 +117,7 @@ export function openMacroModal(options: MacroModalOptions): void {
   };
 
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop && !saving) {
+    if (event.target === backdrop && !saving && !modalWindow?.isRecentlyInteracted()) {
       closeModal();
       return;
     }
@@ -170,6 +173,7 @@ export function openMacroModal(options: MacroModalOptions): void {
 
   window.addEventListener("keydown", onKeyDown, true);
   document.body.appendChild(backdrop);
+  modalWindow = setupModalWindow(form, { draggable: true, resizable: false });
 
   form.querySelector<HTMLInputElement>("#macro-title")?.focus();
 }

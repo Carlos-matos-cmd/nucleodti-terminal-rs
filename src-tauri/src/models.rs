@@ -211,6 +211,8 @@ pub struct AiSettings {
     pub default_read_only_mode: bool,
     #[serde(default = "default_openrouter_auto_free")]
     pub openrouter_auto_free: bool,
+    #[serde(default, alias = "show_ai_command_cards")]
+    pub show_ai_command_cards: bool,
 }
 
 impl Default for AiSettings {
@@ -226,6 +228,7 @@ impl Default for AiSettings {
             require_destructive_confirmation: default_require_destructive_confirmation(),
             default_read_only_mode: default_read_only_mode(),
             openrouter_auto_free: default_openrouter_auto_free(),
+            show_ai_command_cards: false,
         }
     }
 }

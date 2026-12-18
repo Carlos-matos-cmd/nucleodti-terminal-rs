@@ -24,6 +24,9 @@ interface SessionChatState {
   history: AiHistoryMessage[];
   busy: boolean;
   activeRequestId: string | null;
+  activeCommandCount: number;
+  runningCommand: boolean;
+  awaitingApproval: boolean;
   readOnly: boolean;
   userToggledReadOnly: boolean;
   lastUsedProvider: AiProviderId | null;
@@ -326,6 +329,9 @@ export class AiChatPanel {
       if (state.busy) return;
       state.items = [];
       state.history = [];
+      state.activeCommandCount = 0;
+      state.runningCommand = false;
+      state.awaitingApproval = false;
       state.readOnly = Boolean(this.aiSettings.defaultReadOnlyMode);
       state.userToggledReadOnly = false;
       state.lastUsedProvider = null;
@@ -455,6 +461,9 @@ export class AiChatPanel {
         history: [],
         busy: false,
         activeRequestId: null,
+        activeCommandCount: 0,
+        runningCommand: false,
+        awaitingApproval: false,
         readOnly: Boolean(this.aiSettings.defaultReadOnlyMode),
         userToggledReadOnly: false,
         lastUsedProvider: null,
@@ -544,6 +553,9 @@ export class AiChatPanel {
     state.items.push({ kind: "user", content: text });
     state.history.push({ role: "user", content: text });
     state.busy = true;
+    state.activeCommandCount = 0;
+    state.runningCommand = false;
+    state.awaitingApproval = false;
     const requestId = generateId("ai");
     state.activeRequestId = requestId;
 
@@ -572,6 +584,9 @@ export class AiChatPanel {
       if (state.activeRequestId === requestId) {
         state.busy = false;
         state.activeRequestId = null;
+        state.activeCommandCount = 0;
+        state.runningCommand = false;
+        state.awaitingApproval = false;
         this.syncHeader();
         this.renderMessages(true);
       }
@@ -586,6 +601,9 @@ export class AiChatPanel {
       state.items.push({ kind: "notice", content: event.message });
       this.callbacks.onKeyRotated();
     } else if (event.kind === "tool_start" && event.command) {
+      state.activeCommandCount += 1;
+      state.runningCommand = true;
+      state.awaitingApproval = false;
       state.items.push({
         kind: "tool",
         id: generateId("tool"),
@@ -595,6 +613,7 @@ export class AiChatPanel {
         expanded: false,
       });
     } else if (event.kind === "tool_result" && event.command) {
+      state.runningCommand = false;
       const runningTool = [...state.items]
         .reverse()
         .find((it) => it.kind === "tool" && it.command === event.command && it.status === "running");
@@ -615,6 +634,8 @@ export class AiChatPanel {
         });
       }
     } else if (event.kind === "tool_blocked" && event.command) {
+      state.runningCommand = false;
+      state.awaitingApproval = false;
       state.items.push({
         kind: "tool",
         id: generateId("tool"),
@@ -626,6 +647,8 @@ export class AiChatPanel {
       });
     } else if (event.kind === "approval_required" && event.approvalId && event.command) {
       const approvalId = event.approvalId;
+      const targetSessionId = event.sessionId;
+      state.awaitingApproval = true;
       const hostName =
         this.currentSessionId === event.sessionId && this.currentHost
           ? this.currentHost.name
@@ -637,6 +660,13 @@ export class AiChatPanel {
         matchedPattern: event.matchedPattern || "comando critico",
         hostName,
       }).then((approved) => {
+        const s = this.states.get(targetSessionId);
+        if (s) {
+          s.awaitingApproval = false;
+          if (this.currentSessionId === targetSessionId) {
+            this.renderMessages(true);
+          }
+        }
         void aiResolveApproval(approvalId, approved).catch(() => {});
       });
     } else if (event.kind === "assistant_message" && event.message) {
@@ -657,9 +687,15 @@ export class AiChatPanel {
       state.items.push({ kind: "error", content: event.message });
       state.busy = false;
       state.activeRequestId = null;
+      state.activeCommandCount = 0;
+      state.runningCommand = false;
+      state.awaitingApproval = false;
     } else if (event.kind === "done") {
       state.busy = false;
       state.activeRequestId = null;
+      state.activeCommandCount = 0;
+      state.runningCommand = false;
+      state.awaitingApproval = false;
     }
 
     if (this.currentSessionId === event.sessionId) {
@@ -668,9 +704,25 @@ export class AiChatPanel {
     }
   }
 
+  private getProgressLabel(state: SessionChatState): string {
+    if (state.awaitingApproval) {
+      return "Aguardando autorizacao de comando critico...";
+    }
+    if (state.activeCommandCount > 0) {
+      const count = state.activeCommandCount;
+      const unit = count === 1 ? "comando" : "comandos";
+      if (state.runningCommand) {
+        return `Executando diagnostico (${count} ${unit})...`;
+      }
+      return `Analisando resultado (${count} ${unit})...`;
+    }
+    return state.readOnly ? "Elaborando resposta..." : "Analisando servidor...";
+  }
+
   private renderMessages(scrollToBottom = false): void {
     if (!this.currentSessionId) return;
     const state = this.ensureState(this.currentSessionId);
+    const showCommandCards = Boolean(this.aiSettings.showAiCommandCards);
 
     if (state.items.length === 0) {
       const hasKeys = this.hasAnyConfiguredKey();
@@ -683,7 +735,7 @@ export class AiChatPanel {
             ${
               state.readOnly
                 ? "Modo Somente Leitura ativo: a IA sugerira comandos com botao de copiar sem executar nada automaticamente."
-                : "Peca diagnosticos ou comandos. A IA usa a sintaxe exata do OS do host e possui trava de seguranca para comandos criticos."
+                : "Peca diagnosticos ou comandos. Os comandos executam ao vivo no terminal SSH e o resumo final aparece aqui."
             }
           </p>
           ${
@@ -724,7 +776,13 @@ export class AiChatPanel {
         if (item.kind === "error") {
           return `<div class="chat-error">${escapeHtml(item.content)}</div>`;
         }
-        // Tool execution block
+
+        // Command execution cards are hidden by default (live output runs in xterm.js);
+        // rendered only when `showAiCommandCards` is enabled in Settings > IA.
+        if (!showCommandCards) {
+          return "";
+        }
+
         const statusBadge =
           item.status === "running"
             ? `<span class="badge badge--ips badge--compact">Executando...</span>`
@@ -795,7 +853,7 @@ export class AiChatPanel {
       .join("");
 
     const typingHtml = state.busy
-      ? `<div class="chat-typing"><span class="spinner spinner--sm"></span><span>IA analisando...</span></div>`
+      ? `<div class="chat-typing" role="status" aria-live="polite"><span class="spinner spinner--sm"></span><span class="chat-typing__text">${escapeHtml(this.getProgressLabel(state))}</span></div>`
       : "";
 
     this.messagesEl.innerHTML = `${itemsHtml}${typingHtml}`;

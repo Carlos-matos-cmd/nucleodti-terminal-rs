@@ -118,6 +118,7 @@ export interface AiSettings {
   requireDestructiveConfirmation: boolean;
   defaultReadOnlyMode: boolean;
   openrouterAutoFree: boolean;
+  showAiCommandCards: boolean;
 }
 
 export interface ProviderModelInfo {

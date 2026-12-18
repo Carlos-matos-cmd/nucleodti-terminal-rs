@@ -1932,6 +1932,32 @@ body.is-resizing-row * {
   width: min(860px, calc(100vw - 32px));
 }
 
+.modal--draggable .modal__header {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.modal--draggable .modal__header button,
+.modal--draggable .modal__header a {
+  cursor: pointer;
+}
+
+.modal--draggable.is-dragging {
+  border-color: rgba(59, 130, 246, 0.72);
+  box-shadow: 0 26px 60px rgba(2, 6, 23, 0.8), 0 0 0 1px rgba(59, 130, 246, 0.42);
+}
+
+.modal--draggable.is-dragging .modal__header {
+  cursor: grabbing;
+}
+
+body.is-modal-dragging,
+body.is-modal-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
 .modal--resizable {
   position: relative;
   min-width: min(560px, 95vw);
@@ -3383,15 +3409,28 @@ body.is-modal-resizing * {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: rgba(30, 41, 59, 0.58);
+  border: 1px solid rgba(51, 65, 85, 0.7);
   font-size: 11.5px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
+}
+
+.chat-typing__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .spinner--sm {
   width: 14px;
   height: 14px;
   border-width: 2px;
+  flex-shrink: 0;
 }
 
 .ai-chat-composer {

@@ -21,7 +21,7 @@ import type {
   PromptHostContext,
   ProviderModelInfo,
 } from "../types";
-import { escapeHtml, makeModalResizable, notifyModalClosed, showToast } from "./modal";
+import { escapeHtml, notifyModalClosed, setupModalWindow, showToast } from "./modal";
 
 export type ConfigTab = "terminal" | "ai" | "prompt" | "backup";
 
@@ -421,6 +421,20 @@ export function openConfigModal(options: ConfigModalOptions): void {
                 <span>Ativar fallback automatico entre provedores</span>
               </label>
               <p class="form-hint" id="ai-fallback-hint"></p>
+            </div>
+
+            <div class="form-field form-field--full">
+              <label class="checkbox-row" for="cfg-ai-show-command-cards">
+                <input
+                  id="cfg-ai-show-command-cards"
+                  type="checkbox"
+                  ${settings.ai.showAiCommandCards ? "checked" : ""}
+                />
+                <span>Mostrar cards de comandos executados no Chat IA</span>
+              </label>
+              <p class="form-hint">
+                Por padrao, o Chat IA exibe apenas o resumo final e os comandos rodam ao vivo no terminal SSH. Ative para mostrar tambem os cards detalhados na conversa.
+              </p>
             </div>
           </div>
         </div>
@@ -925,15 +939,15 @@ export function openConfigModal(options: ConfigModalOptions): void {
     }
   };
 
-  let modalResizer: ReturnType<typeof makeModalResizable> | null = null;
+  let modalWindow: ReturnType<typeof setupModalWindow> | null = null;
 
   const closeModal = () => {
     if (previewDebounce !== null) {
       window.clearTimeout(previewDebounce);
     }
     window.removeEventListener("keydown", onKeyDown, true);
-    modalResizer?.cleanup();
-    modalResizer = null;
+    modalWindow?.cleanup();
+    modalWindow = null;
     backdrop.remove();
     notifyModalClosed();
   };
@@ -1148,7 +1162,7 @@ export function openConfigModal(options: ConfigModalOptions): void {
   });
 
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop && !saving && !backupBusy && !modalResizer?.isRecentlyResized()) {
+    if (event.target === backdrop && !saving && !backupBusy && !modalWindow?.isRecentlyInteracted()) {
       closeModal();
       return;
     }
@@ -1193,6 +1207,8 @@ export function openConfigModal(options: ConfigModalOptions): void {
       ? "bottom"
       : "right") as AiChatPosition;
     const autoFallback = form.querySelector<HTMLInputElement>("#cfg-ai-fallback")!.checked;
+    const showAiCommandCards =
+      form.querySelector<HTMLInputElement>("#cfg-ai-show-command-cards")!.checked;
     const systemPrompt = promptTextarea.value;
     const requireDestructiveConfirmation = requireDestructiveCheckbox.checked;
     const defaultReadOnlyMode = defaultReadOnlyCheckbox.checked;
@@ -1228,6 +1244,7 @@ export function openConfigModal(options: ConfigModalOptions): void {
           requireDestructiveConfirmation,
           defaultReadOnlyMode,
           openrouterAutoFree,
+          showAiCommandCards,
         },
       });
       closeModal();
@@ -1246,11 +1263,14 @@ export function openConfigModal(options: ConfigModalOptions): void {
   }
   window.addEventListener("keydown", onKeyDown, true);
   document.body.appendChild(backdrop);
-  modalResizer = makeModalResizable(form, {
-    storageKey: "config",
-    minWidth: 560,
-    minHeight: 460,
-    maxWidthVw: 95,
-    maxHeightVh: 92,
+  modalWindow = setupModalWindow(form, {
+    draggable: true,
+    resizable: {
+      storageKey: "config",
+      minWidth: 560,
+      minHeight: 460,
+      maxWidthVw: 95,
+      maxHeightVh: 92,
+    },
   });
 }

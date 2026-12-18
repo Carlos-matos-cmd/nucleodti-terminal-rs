@@ -389,26 +389,28 @@ impl AiManager {
                         });
                         conversation.push(assistant_tool_msg);
 
-                        if let Some(ref pre_text) = parsed.content {
-                            if !pre_text.trim().is_empty() {
-                                emit_event(
-                                    &app,
-                                    AiChatEvent {
-                                        request_id: req.request_id.clone(),
-                                        session_id: req.session_id.clone(),
-                                        kind: "assistant_message".to_string(),
-                                        message: Some(pre_text.clone()),
-                                        command: None,
-                                        reason: None,
-                                        output: None,
-                                        exit_code: None,
-                                        approval_id: None,
-                                        matched_pattern: None,
-                                        provider: Some(success.provider.clone()),
-                                        model: Some(success.model.clone()),
-                                        active_key_index: Some(success.active_key_index),
-                                    },
-                                );
+                        if settings.ai.show_ai_command_cards {
+                            if let Some(ref pre_text) = parsed.content {
+                                if !pre_text.trim().is_empty() {
+                                    emit_event(
+                                        &app,
+                                        AiChatEvent {
+                                            request_id: req.request_id.clone(),
+                                            session_id: req.session_id.clone(),
+                                            kind: "assistant_message".to_string(),
+                                            message: Some(pre_text.clone()),
+                                            command: None,
+                                            reason: None,
+                                            output: None,
+                                            exit_code: None,
+                                            approval_id: None,
+                                            matched_pattern: None,
+                                            provider: Some(success.provider.clone()),
+                                            model: Some(success.model.clone()),
+                                            active_key_index: Some(success.active_key_index),
+                                        },
+                                    );
+                                }
                             }
                         }
 

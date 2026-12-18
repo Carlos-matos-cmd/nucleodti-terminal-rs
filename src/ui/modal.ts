@@ -254,9 +254,14 @@ export interface ResizableModalOptions {
   maxHeightVh?: number;
 }
 
-export interface ResizableModalController {
+export interface ModalWindowController {
   cleanup: () => void;
-  isRecentlyResized: () => boolean;
+  isRecentlyInteracted: () => boolean;
+}
+
+export interface ModalWindowOptions {
+  draggable?: boolean;
+  resizable?: ResizableModalOptions | false;
 }
 
 type ResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
@@ -277,6 +282,147 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+function clampModalPositionToViewport(
+  modalEl: HTMLElement,
+  headerEl: HTMLElement | null,
+  left: number,
+  top: number,
+): { left: number; top: number } {
+  const rect = modalEl.getBoundingClientRect();
+  const modalW = Math.max(200, rect.width);
+  const headerH = Math.max(40, Math.round(headerEl?.getBoundingClientRect().height || 52));
+  const pad = 8;
+  const minVisibleX = Math.min(180, Math.max(100, Math.round(modalW * 0.5)));
+
+  const minLeft = Math.min(pad, minVisibleX - modalW);
+  const maxLeft = Math.max(pad, window.innerWidth - minVisibleX);
+  const minTop = pad;
+  const maxTop = Math.max(pad, window.innerHeight - headerH - pad);
+
+  return {
+    left: clampNumber(left, minLeft, maxLeft),
+    top: clampNumber(top, minTop, maxTop),
+  };
+}
+
+/**
+ * Enables desktop-window dragging via the modal header (`.modal__header`) with zero jump on
+ * start, viewport safety clamping, and double-click on the title bar to re-center.
+ */
+export function makeModalDraggable(modalEl: HTMLElement): ModalWindowController {
+  const headerEl = modalEl.querySelector<HTMLElement>(".modal__header");
+  if (!headerEl) {
+    return {
+      cleanup: () => {},
+      isRecentlyInteracted: () => false,
+    };
+  }
+
+  modalEl.classList.add("modal--draggable");
+  const titleRow = headerEl.querySelector<HTMLElement>(".modal__title-row");
+  if (titleRow && !titleRow.title) {
+    titleRow.title = "Arraste para mover • Duplo clique para centralizar";
+  }
+
+  let lastDragEndedAt = 0;
+
+  const isIgnoredTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(
+      target.closest("button, a, input, select, textarea, [data-action], .modal-resize-handle"),
+    );
+  };
+
+  const onHeaderPointerDown = (event: PointerEvent) => {
+    if (event.button !== 0 || isIgnoredTarget(event.target)) return;
+
+    const startRect = modalEl.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let dragging = false;
+
+    const onPointerMove = (moveEv: PointerEvent) => {
+      const dx = moveEv.clientX - startX;
+      const dy = moveEv.clientY - startY;
+
+      if (!dragging) {
+        if (Math.hypot(dx, dy) < 3) return;
+        dragging = true;
+
+        // Lock exact visual coordinates to `fixed` so the modal never jumps on drag start
+        modalEl.style.position = "fixed";
+        modalEl.style.left = `${Math.round(startRect.left)}px`;
+        modalEl.style.top = `${Math.round(startRect.top)}px`;
+        modalEl.style.margin = "0";
+        modalEl.style.transform = "none";
+        modalEl.classList.add("is-dragging");
+        document.body.classList.add("is-modal-dragging");
+      }
+
+      moveEv.preventDefault();
+      const clamped = clampModalPositionToViewport(
+        modalEl,
+        headerEl,
+        startRect.left + dx,
+        startRect.top + dy,
+      );
+      modalEl.style.left = `${Math.round(clamped.left)}px`;
+      modalEl.style.top = `${Math.round(clamped.top)}px`;
+    };
+
+    let finished = false;
+    const finishDrag = () => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finishDrag);
+      window.removeEventListener("pointercancel", finishDrag);
+
+      if (dragging) {
+        modalEl.classList.remove("is-dragging");
+        document.body.classList.remove("is-modal-dragging");
+        lastDragEndedAt = Date.now();
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", finishDrag);
+  };
+
+  const onHeaderDblClick = (event: MouseEvent) => {
+    if (isIgnoredTarget(event.target)) return;
+    // Re-center in the backdrop flexbox while preserving any custom resized width/height
+    modalEl.style.position = "";
+    modalEl.style.left = "";
+    modalEl.style.top = "";
+    modalEl.style.margin = "";
+    modalEl.style.transform = "";
+  };
+
+  const onWindowResize = () => {
+    if (modalEl.style.position !== "fixed") return;
+    const rect = modalEl.getBoundingClientRect();
+    const clamped = clampModalPositionToViewport(modalEl, headerEl, rect.left, rect.top);
+    modalEl.style.left = `${Math.round(clamped.left)}px`;
+    modalEl.style.top = `${Math.round(clamped.top)}px`;
+  };
+
+  headerEl.addEventListener("pointerdown", onHeaderPointerDown);
+  headerEl.addEventListener("dblclick", onHeaderDblClick);
+  window.addEventListener("resize", onWindowResize);
+
+  return {
+    cleanup: () => {
+      headerEl.removeEventListener("pointerdown", onHeaderPointerDown);
+      headerEl.removeEventListener("dblclick", onHeaderDblClick);
+      window.removeEventListener("resize", onWindowResize);
+      document.body.classList.remove("is-modal-dragging");
+    },
+    isRecentlyInteracted: () => Date.now() - lastDragEndedAt < 250,
+  };
+}
+
 /**
  * Turns a `.modal` container into a desktop-style resizable window with edge handles
  * and a discreet bottom-right visual grip, keeping body scroll and sticky footer intact.
@@ -284,7 +430,7 @@ function clampNumber(value: number, min: number, max: number): number {
 export function makeModalResizable(
   modalEl: HTMLElement,
   options: ResizableModalOptions = {},
-): ResizableModalController {
+): ModalWindowController {
   const {
     storageKey,
     minWidth = 560,
@@ -294,6 +440,7 @@ export function makeModalResizable(
   } = options;
 
   modalEl.classList.add("modal--resizable");
+  const headerEl = modalEl.querySelector<HTMLElement>(".modal__header");
 
   const getBounds = () => {
     const maxW = Math.max(300, Math.floor((window.innerWidth * maxWidthVw) / 100));
@@ -325,7 +472,6 @@ export function makeModalResizable(
   }
 
   let lastResizeEndedAt = 0;
-  let anchored = false;
 
   const directions: ResizeDir[] = ["n", "s", "e", "w", "nw", "ne", "sw", "se"];
   const createdHandles: HTMLElement[] = [];
@@ -355,14 +501,14 @@ export function makeModalResizable(
       const startW = rect.width;
       const startH = rect.height;
 
-      // Anchor modal in viewport coordinates so the opposite edge never shifts unexpectedly
-      anchored = true;
+      // Anchor modal in viewport coordinates so dragged position and opposite edge stay intact
       modalEl.style.position = "fixed";
-      modalEl.style.left = `${startLeft}px`;
-      modalEl.style.top = `${startTop}px`;
-      modalEl.style.width = `${startW}px`;
-      modalEl.style.height = `${startH}px`;
+      modalEl.style.left = `${Math.round(startLeft)}px`;
+      modalEl.style.top = `${Math.round(startTop)}px`;
+      modalEl.style.width = `${Math.round(startW)}px`;
+      modalEl.style.height = `${Math.round(startH)}px`;
       modalEl.style.margin = "0";
+      modalEl.style.transform = "none";
       modalEl.classList.add("is-resizing");
 
       const prevBodyCursor = document.body.style.cursor;
@@ -477,16 +623,10 @@ export function makeModalResizable(
     if (modalEl.style.height) {
       modalEl.style.height = `${clampedH}px`;
     }
-    if (anchored) {
-      const pad = 8;
-      const clampedLeft = Math.round(
-        clampNumber(rect.left, pad, Math.max(pad, window.innerWidth - clampedW - pad)),
-      );
-      const clampedTop = Math.round(
-        clampNumber(rect.top, pad, Math.max(pad, window.innerHeight - clampedH - pad)),
-      );
-      modalEl.style.left = `${clampedLeft}px`;
-      modalEl.style.top = `${clampedTop}px`;
+    if (modalEl.style.position === "fixed") {
+      const clamped = clampModalPositionToViewport(modalEl, headerEl, rect.left, rect.top);
+      modalEl.style.left = `${Math.round(clamped.left)}px`;
+      modalEl.style.top = `${Math.round(clamped.top)}px`;
     }
   };
 
@@ -500,6 +640,33 @@ export function makeModalResizable(
       }
       document.body.classList.remove("is-modal-resizing");
     },
-    isRecentlyResized: () => Date.now() - lastResizeEndedAt < 250,
+    isRecentlyInteracted: () => Date.now() - lastResizeEndedAt < 250,
+  };
+}
+
+/**
+ * Convenience helper combining draggable title bar and optional edge/corner resizing.
+ */
+export function setupModalWindow(
+  modalEl: HTMLElement,
+  options: ModalWindowOptions = {},
+): ModalWindowController {
+  const { draggable = true, resizable = false } = options;
+  const controllers: ModalWindowController[] = [];
+
+  if (draggable) {
+    controllers.push(makeModalDraggable(modalEl));
+  }
+  if (resizable) {
+    controllers.push(makeModalResizable(modalEl, resizable));
+  }
+
+  return {
+    cleanup: () => {
+      for (const ctrl of controllers) {
+        ctrl.cleanup();
+      }
+    },
+    isRecentlyInteracted: () => controllers.some((ctrl) => ctrl.isRecentlyInteracted()),
   };
 }

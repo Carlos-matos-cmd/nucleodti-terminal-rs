@@ -1,6 +1,6 @@
 import { icons } from "../icons";
 import type { AppInfo } from "../types";
-import { escapeHtml, notifyModalClosed } from "./modal";
+import { escapeHtml, notifyModalClosed, setupModalWindow } from "./modal";
 
 export function openAboutModal(appInfo: AppInfo): void {
   const backdrop = document.createElement("div");
@@ -58,8 +58,13 @@ export function openAboutModal(appInfo: AppInfo): void {
     </div>
   `;
 
+  const modalEl = backdrop.querySelector<HTMLElement>(".modal")!;
+  let modalWindow: ReturnType<typeof setupModalWindow> | null = null;
+
   const closeModal = () => {
     window.removeEventListener("keydown", onKeyDown, true);
+    modalWindow?.cleanup();
+    modalWindow = null;
     backdrop.remove();
     notifyModalClosed();
   };
@@ -72,11 +77,16 @@ export function openAboutModal(appInfo: AppInfo): void {
   };
 
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop || (event.target as HTMLElement).closest('[data-action="close"]')) {
+    if (event.target === backdrop && !modalWindow?.isRecentlyInteracted()) {
+      closeModal();
+      return;
+    }
+    if ((event.target as HTMLElement).closest('[data-action="close"]')) {
       closeModal();
     }
   });
 
   window.addEventListener("keydown", onKeyDown, true);
   document.body.appendChild(backdrop);
+  modalWindow = setupModalWindow(modalEl, { draggable: true, resizable: false });
 }

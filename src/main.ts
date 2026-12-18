@@ -69,6 +69,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     requireDestructiveConfirmation: true,
     defaultReadOnlyMode: false,
     openrouterAutoFree: false,
+    showAiCommandCards: false,
   },
 };
 

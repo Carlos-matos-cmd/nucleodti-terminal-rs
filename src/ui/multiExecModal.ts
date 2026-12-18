@@ -3,7 +3,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { execMultiHost, onMultiExecProgress } from "../api";
 import { icons } from "../icons";
 import type { Host, HostProbeState, MultiExecHostResult } from "../types";
-import { escapeHtml, makeModalResizable, notifyModalClosed, showToast } from "./modal";
+import { escapeHtml, notifyModalClosed, setupModalWindow, showToast } from "./modal";
 
 export interface MultiExecModalOptions {
   hosts: Host[];
@@ -269,7 +269,7 @@ export function openMultiExecModal(options: MultiExecModalOptions): void {
   };
 
   const modalEl = backdrop.querySelector<HTMLElement>(".modal")!;
-  let modalResizer: ReturnType<typeof makeModalResizable> | null = null;
+  let modalWindow: ReturnType<typeof setupModalWindow> | null = null;
 
   const closeModal = () => {
     window.removeEventListener("keydown", onKeyDown, true);
@@ -277,8 +277,8 @@ export function openMultiExecModal(options: MultiExecModalOptions): void {
       unlistenProgress();
       unlistenProgress = null;
     }
-    modalResizer?.cleanup();
-    modalResizer = null;
+    modalWindow?.cleanup();
+    modalWindow = null;
     backdrop.remove();
     notifyModalClosed();
   };
@@ -414,7 +414,7 @@ export function openMultiExecModal(options: MultiExecModalOptions): void {
   });
 
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop && !running && !modalResizer?.isRecentlyResized()) {
+    if (event.target === backdrop && !running && !modalWindow?.isRecentlyInteracted()) {
       closeModal();
       return;
     }
@@ -435,11 +435,14 @@ export function openMultiExecModal(options: MultiExecModalOptions): void {
   syncSelectionState();
   window.addEventListener("keydown", onKeyDown, true);
   document.body.appendChild(backdrop);
-  modalResizer = makeModalResizable(modalEl, {
-    storageKey: "multiExec",
-    minWidth: 560,
-    minHeight: 460,
-    maxWidthVw: 95,
-    maxHeightVh: 92,
+  modalWindow = setupModalWindow(modalEl, {
+    draggable: true,
+    resizable: {
+      storageKey: "multiExec",
+      minWidth: 560,
+      minHeight: 460,
+      maxWidthVw: 95,
+      maxHeightVh: 92,
+    },
   });
 }
