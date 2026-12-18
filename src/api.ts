@@ -19,6 +19,7 @@ import type {
   MacroItem,
   MultiExecHostResult,
   MultiExecRequest,
+  ProviderModelInfo,
   SftpDirListing,
   SshConnectRequest,
   SshDataEvent,
@@ -250,6 +251,18 @@ export async function getDefaultAiSystemPrompt(): Promise<string> {
 
 export async function previewAiSystemPrompt(request: AiPromptPreviewRequest): Promise<string> {
   return invoke<string>("preview_ai_system_prompt", { request });
+}
+
+export async function fetchProviderModels(
+  provider: "openrouter" | "gemini",
+  forceRefresh = false,
+  apiKey?: string | null,
+): Promise<ProviderModelInfo[]> {
+  return invoke<ProviderModelInfo[]>("fetch_provider_models", {
+    provider,
+    forceRefresh,
+    apiKey: apiKey?.trim() ? apiKey.trim() : null,
+  });
 }
 
 export async function onSshData(handler: (event: SshDataEvent) => void): Promise<UnlistenFn> {

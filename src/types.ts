@@ -117,6 +117,16 @@ export interface AiSettings {
   systemPrompt: string;
   requireDestructiveConfirmation: boolean;
   defaultReadOnlyMode: boolean;
+  openrouterAutoFree: boolean;
+}
+
+export interface ProviderModelInfo {
+  id: string;
+  name: string;
+  isFree: boolean;
+  supportsTools: boolean;
+  contextLength: number | null;
+  supportsText: boolean;
 }
 
 export type CursorStyle = "block" | "bar" | "underline";

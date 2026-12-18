@@ -70,6 +70,14 @@ pub fn default_read_only_mode() -> bool {
     false
 }
 
+pub fn default_openrouter_auto_free() -> bool {
+    false
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PortKnockRule {
@@ -201,6 +209,8 @@ pub struct AiSettings {
     pub require_destructive_confirmation: bool,
     #[serde(default = "default_read_only_mode")]
     pub default_read_only_mode: bool,
+    #[serde(default = "default_openrouter_auto_free")]
+    pub openrouter_auto_free: bool,
 }
 
 impl Default for AiSettings {
@@ -215,6 +225,7 @@ impl Default for AiSettings {
             system_prompt: default_ai_system_prompt(),
             require_destructive_confirmation: default_require_destructive_confirmation(),
             default_read_only_mode: default_read_only_mode(),
+            openrouter_auto_free: default_openrouter_auto_free(),
         }
     }
 }
@@ -445,6 +456,18 @@ pub struct AiChatEvent {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub active_key_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelInfo {
+    pub id: String,
+    pub name: String,
+    pub is_free: bool,
+    pub supports_tools: bool,
+    pub context_length: Option<u64>,
+    #[serde(default = "default_true")]
+    pub supports_text: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

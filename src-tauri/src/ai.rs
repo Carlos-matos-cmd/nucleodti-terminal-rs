@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
@@ -9,7 +9,8 @@ use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
 use crate::models::{
-    AiChatEvent, AiChatRequest, AiSettings, PromptHostContext, DEFAULT_AI_SYSTEM_PROMPT,
+    AiChatEvent, AiChatRequest, AiSettings, PromptHostContext, ProviderModelInfo,
+    DEFAULT_AI_SYSTEM_PROMPT,
 };
 use crate::ssh::SshManager;
 use crate::storage::Storage;
@@ -17,17 +18,158 @@ use crate::storage::Storage;
 pub const EVENT_AI_CHAT: &str = "ai-chat-event";
 
 pub const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub const OPENROUTER_MODELS_ENDPOINT: &str = "https://openrouter.ai/api/v1/models";
 pub const GEMINI_OPENAI_ENDPOINT: &str =
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+pub const GEMINI_MODELS_ENDPOINT: &str =
+    "https://generativelanguage.googleapis.com/v1beta/models";
+pub const OPENROUTER_FREE_ROUTER_ID: &str = "openrouter/free";
+pub const AUTO_FREE_MAX_MODELS: usize = 8;
+pub const AUTO_FREE_COOLDOWN_SECS: u64 = 180;
 
 #[derive(Clone, Default)]
 pub struct AiManager {
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    models_cache: Arc<Mutex<HashMap<String, Vec<ProviderModelInfo>>>>,
+    model_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl AiManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub async fn fetch_provider_models(
+        &self,
+        storage: &Storage,
+        provider: &str,
+        force_refresh: bool,
+        api_key_override: Option<String>,
+    ) -> Result<Vec<ProviderModelInfo>, String> {
+        let prov = if provider.eq_ignore_ascii_case("gemini") {
+            "gemini"
+        } else {
+            "openrouter"
+        };
+
+        if !force_refresh {
+            let guard = self.models_cache.lock().await;
+            if let Some(cached) = guard.get(prov) {
+                if !cached.is_empty() {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let settings = storage.get_settings()?;
+        let active_key = api_key_override
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .or_else(|| {
+                let cfg = settings.ai.provider_config(prov);
+                if cfg.api_keys.is_empty() {
+                    None
+                } else {
+                    Some(cfg.api_keys[cfg.active_key_index % cfg.api_keys.len()].clone())
+                }
+            });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent("NucleoDTI-Terminal")
+            .build()
+            .map_err(|e| format!("Falha ao inicializar cliente HTTP: {}", e))?;
+
+        let models = if prov == "gemini" {
+            let key = active_key.ok_or_else(|| {
+                "Cadastre ao menos uma chave de API do Google Gemini para listar os modelos."
+                    .to_string()
+            })?;
+            let resp = client
+                .get(GEMINI_MODELS_ENDPOINT)
+                .query(&[("pageSize", "100")])
+                .header("x-goog-api-key", &key)
+                .send()
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Falha de rede ao listar modelos do Google Gemini: {}",
+                        scrub_secret(&e.to_string(), std::slice::from_ref(&key))
+                    )
+                })?;
+
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                let snippet = extract_error_summary(&body, std::slice::from_ref(&key));
+                return Err(format!(
+                    "Erro HTTP {} ao consultar modelos do Google Gemini: {}",
+                    status, snippet
+                ));
+            }
+            parse_gemini_models_json(&body)?
+        } else {
+            let mut req = client
+                .get(OPENROUTER_MODELS_ENDPOINT)
+                .header(
+                    "HTTP-Referer",
+                    "https://github.com/Carlos-matos-cmd/nucleodti-terminal-rs",
+                )
+                .header("X-Title", "NucleoDTI Terminal");
+
+            let keys_for_scrub: Vec<String> = match active_key {
+                Some(ref key) => {
+                    req = req.bearer_auth(key);
+                    vec![key.clone()]
+                }
+                None => Vec::new(),
+            };
+
+            let resp = req.send().await.map_err(|e| {
+                format!(
+                    "Falha de rede ao listar modelos da OpenRouter: {}",
+                    scrub_secret(&e.to_string(), &keys_for_scrub)
+                )
+            })?;
+
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                let snippet = extract_error_summary(&body, &keys_for_scrub);
+                return Err(format!(
+                    "Erro HTTP {} ao consultar modelos da OpenRouter: {}",
+                    status, snippet
+                ));
+            }
+            parse_openrouter_models_json(&body)?
+        };
+
+        if !models.is_empty() {
+            let mut guard = self.models_cache.lock().await;
+            guard.insert(prov.to_string(), models.clone());
+        }
+
+        Ok(models)
+    }
+
+    async fn snapshot_active_cooldowns(&self) -> HashMap<String, Instant> {
+        let now = Instant::now();
+        let mut guard = self.model_cooldowns.lock().await;
+        guard.retain(|_, expires_at| *expires_at > now);
+        guard.clone()
+    }
+
+    async fn mark_models_in_cooldown(&self, model_ids: &[String]) {
+        if model_ids.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(AUTO_FREE_COOLDOWN_SECS);
+        let mut guard = self.model_cooldowns.lock().await;
+        guard.retain(|_, exp| *exp > now);
+        for id in model_ids {
+            guard.insert(id.clone(), expires_at);
+        }
     }
 
     pub async fn resolve_approval(&self, approval_id: &str, approved: bool) -> Result<(), String> {
@@ -134,6 +276,20 @@ impl AiManager {
             }));
         }
 
+        let openrouter_auto_free_may_run = settings.ai.openrouter_auto_free
+            && (settings.ai.provider == "openrouter"
+                || (settings.ai.auto_fallback && !settings.ai.openrouter.api_keys.is_empty()));
+
+        let openrouter_models = if openrouter_auto_free_may_run {
+            self.fetch_provider_models(storage, "openrouter", false, None)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut last_auto_free_model: Option<String> = None;
+
         let max_iterations = settings.ai.max_iterations.clamp(1, 20) as usize;
         let tools_payload = if req.read_only {
             None
@@ -154,19 +310,38 @@ impl AiManager {
                 }
             }
 
-            let call_outcome = call_with_failover_and_fallback(
+            let auto_free_candidates = if openrouter_auto_free_may_run {
+                let cooldowns = self.snapshot_active_cooldowns().await;
+                select_auto_free_candidates(
+                    &openrouter_models,
+                    req.read_only,
+                    &cooldowns,
+                    Instant::now(),
+                    last_auto_free_model.as_deref(),
+                    AUTO_FREE_MAX_MODELS,
+                )
+            } else {
+                Vec::new()
+            };
+
+            let call_outcome = call_with_failover_fallback_and_autofree(
                 &settings.ai,
+                &auto_free_candidates,
                 |provider, api_key, model| {
                     let http = client.clone();
                     let mut payload = body_base.clone();
                     payload["model"] = json!(model);
-                    async move { send_openai_compatible_request(&http, &provider, &api_key, &payload).await }
+                    async move {
+                        send_openai_compatible_request(&http, &provider, &api_key, &payload).await
+                    }
                 },
             )
             .await;
 
             match call_outcome {
                 Ok(success) => {
+                    self.mark_models_in_cooldown(&success.cooldown_models).await;
+
                     for (prov, new_idx) in &success.persisted_key_indices {
                         if let Ok(updated) = storage.update_provider_active_key(prov, *new_idx) {
                             settings = updated;
@@ -182,6 +357,26 @@ impl AiManager {
                             Some(success.model.clone()),
                             Some(success.active_key_index),
                         );
+                    }
+
+                    if success.used_auto_free {
+                        let already_announced = success
+                            .notices
+                            .iter()
+                            .any(|n| n.contains(&success.model));
+                        if last_auto_free_model.as_deref() != Some(success.model.as_str())
+                            && !already_announced
+                        {
+                            emit_notice(
+                                &app,
+                                &req,
+                                &format!("Auto-Free: respondido por {} (free).", success.model),
+                                Some(success.provider.clone()),
+                                Some(success.model.clone()),
+                                Some(success.active_key_index),
+                            );
+                        }
+                        last_auto_free_model = Some(success.model.clone());
                     }
 
                     let parsed = parse_completion_choice(&success.body_json)?;
@@ -385,6 +580,7 @@ impl AiManager {
                     return Ok(());
                 }
                 Err(fail) => {
+                    self.mark_models_in_cooldown(&fail.cooldown_models).await;
                     for (prov, new_idx) in &fail.persisted_key_indices {
                         let _ = storage.update_provider_active_key(prov, *new_idx);
                     }
@@ -417,6 +613,8 @@ pub struct FailoverSuccess {
     pub body_json: Value,
     pub notices: Vec<String>,
     pub persisted_key_indices: Vec<(String, usize)>,
+    pub cooldown_models: Vec<String>,
+    pub used_auto_free: bool,
 }
 
 #[derive(Debug)]
@@ -424,6 +622,7 @@ pub struct FailoverFailure {
     pub message: String,
     pub notices: Vec<String>,
     pub persisted_key_indices: Vec<(String, usize)>,
+    pub cooldown_models: Vec<String>,
 }
 
 pub fn provider_label(provider: &str) -> &'static str {
@@ -448,6 +647,341 @@ pub fn other_provider(provider: &str) -> &'static str {
     } else {
         "gemini"
     }
+}
+
+fn is_zero_price_value(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            trimmed.parse::<f64>().map(|n| n == 0.0).unwrap_or(false)
+        }
+        Some(Value::Number(n)) => n.as_f64().map(|v| v == 0.0).unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn model_supports_text_chat(item: &Value, id_lower: &str) -> bool {
+    if let Some(arch) = item.get("architecture") {
+        let mut checked_explicit_modalities = false;
+
+        if let Some(outputs) = arch.get("output_modalities").and_then(|v| v.as_array()) {
+            if !outputs.is_empty() {
+                checked_explicit_modalities = true;
+                let has_text_out = outputs
+                    .iter()
+                    .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("text")));
+                if !has_text_out {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(inputs) = arch.get("input_modalities").and_then(|v| v.as_array()) {
+            if !inputs.is_empty() {
+                checked_explicit_modalities = true;
+                let has_text_in = inputs
+                    .iter()
+                    .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("text")));
+                if !has_text_in {
+                    return false;
+                }
+            }
+        }
+
+        if !checked_explicit_modalities {
+            if let Some(modality) = arch.get("modality").and_then(|v| v.as_str()) {
+                let lower = modality.to_lowercase();
+                if let Some((inp, out)) = lower.split_once("->") {
+                    if !inp.contains("text") || !out.contains("text") {
+                        return false;
+                    }
+                } else if !lower.contains("text") {
+                    return false;
+                }
+            }
+        }
+    } else {
+        // Fallback heuristic when architecture metadata is absent
+        for blocked in [
+            "embedding",
+            "whisper",
+            "dall-e",
+            "stable-diffusion",
+            "flux-",
+            "/flux",
+            "-tts",
+            "/tts",
+            "audio-only",
+            "image-generation",
+        ] {
+            if id_lower.contains(blocked) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// Parses OpenRouter `GET /api/v1/models` JSON response into sorted `ProviderModelInfo` items.
+pub fn parse_openrouter_models_json(body: &str) -> Result<Vec<ProviderModelInfo>, String> {
+    let root: Value = serde_json::from_str(body)
+        .map_err(|e| format!("Resposta JSON invalida da OpenRouter: {}", e))?;
+
+    let arr = root
+        .get("data")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Resposta da OpenRouter sem lista 'data' de modelos.".to_string())?;
+
+    let mut seen = HashSet::new();
+    let mut models = Vec::with_capacity(arr.len());
+
+    for item in arr {
+        let Some(id_raw) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let id = id_raw.trim().to_string();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+
+        let id_lower = id.to_lowercase();
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_string();
+
+        let pricing = item.get("pricing");
+        let zero_pricing = pricing.is_some()
+            && is_zero_price_value(pricing.and_then(|p| p.get("prompt")))
+            && is_zero_price_value(pricing.and_then(|p| p.get("completion")));
+
+        let is_free = id_lower == OPENROUTER_FREE_ROUTER_ID
+            || id_lower.ends_with(":free")
+            || zero_pricing;
+
+        let supports_tools = item
+            .get("supported_parameters")
+            .and_then(|v| v.as_array())
+            .map(|params| {
+                params
+                    .iter()
+                    .any(|p| p.as_str().is_some_and(|s| s.eq_ignore_ascii_case("tools")))
+            })
+            .unwrap_or(false);
+
+        let context_length = item
+            .get("context_length")
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                item.get("top_provider")
+                    .and_then(|tp| tp.get("context_length"))
+                    .and_then(|v| v.as_u64())
+            });
+
+        let supports_text = model_supports_text_chat(item, &id_lower);
+
+        models.push(ProviderModelInfo {
+            id,
+            name,
+            is_free,
+            supports_tools,
+            context_length,
+            supports_text,
+        });
+    }
+
+    // Highlight free models first (with openrouter/free & tool-capable text models at top)
+    models.sort_by(|a, b| {
+        let a_router = a.id.eq_ignore_ascii_case(OPENROUTER_FREE_ROUTER_ID);
+        let b_router = b.id.eq_ignore_ascii_case(OPENROUTER_FREE_ROUTER_ID);
+
+        b.is_free
+            .cmp(&a.is_free)
+            .then_with(|| b_router.cmp(&a_router))
+            .then_with(|| {
+                if a.is_free && b.is_free {
+                    b.supports_text
+                        .cmp(&a.supports_text)
+                        .then_with(|| b.supports_tools.cmp(&a.supports_tools))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(models)
+}
+
+/// Parses Google Gemini `GET /v1beta/models` JSON response, keeping only `generateContent` models
+/// and stripping the `"models/"` prefix for OpenAI-compatible endpoint usage.
+pub fn parse_gemini_models_json(body: &str) -> Result<Vec<ProviderModelInfo>, String> {
+    let root: Value = serde_json::from_str(body)
+        .map_err(|e| format!("Resposta JSON invalida do Google Gemini: {}", e))?;
+
+    let arr = root
+        .get("models")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Resposta do Google Gemini sem lista 'models'.".to_string())?;
+
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+
+    for item in arr {
+        let supports_generate = item
+            .get("supportedGenerationMethods")
+            .and_then(|v| v.as_array())
+            .map(|methods| {
+                methods
+                    .iter()
+                    .any(|m| m.as_str().is_some_and(|s| s == "generateContent"))
+            })
+            .unwrap_or(false);
+
+        if !supports_generate {
+            continue;
+        }
+
+        let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let normalized_id = raw_name
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(raw_name.trim())
+            .trim()
+            .to_string();
+
+        if normalized_id.is_empty() || !seen.insert(normalized_id.clone()) {
+            continue;
+        }
+
+        let name = item
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&normalized_id)
+            .to_string();
+
+        let id_lower = normalized_id.to_lowercase();
+        let supports_text = !id_lower.contains("embedding")
+            && !id_lower.contains("imagen")
+            && !id_lower.contains("veo")
+            && !id_lower.contains("-tts");
+        let supports_tools =
+            supports_text && !id_lower.contains("gemma") && !id_lower.contains("-image");
+
+        let context_length = item.get("inputTokenLimit").and_then(|v| v.as_u64());
+
+        models.push(ProviderModelInfo {
+            id: normalized_id,
+            name,
+            is_free: true,
+            supports_tools,
+            context_length,
+            supports_text,
+        });
+    }
+
+    models.sort_by(|a, b| {
+        let rank = |id: &str| -> u8 {
+            let l = id.to_lowercase();
+            if l == "gemini-2.5-flash" {
+                0
+            } else if l.starts_with("gemini-2.5-") {
+                1
+            } else if l.starts_with("gemini-2.0-") {
+                2
+            } else if l.starts_with("gemini-") {
+                3
+            } else {
+                4
+            }
+        };
+        rank(&a.id)
+            .cmp(&rank(&b.id))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(models)
+}
+
+/// Builds the ordered Auto-Free model queue for OpenRouter, honoring read-only mode,
+/// tool-calling support, text capability, session cooldowns, and safe attempt ceiling.
+pub fn select_auto_free_candidates(
+    models: &[ProviderModelInfo],
+    read_only: bool,
+    cooldowns: &HashMap<String, Instant>,
+    now: Instant,
+    preferred_first: Option<&str>,
+    max_candidates: usize,
+) -> Vec<String> {
+    let limit = max_candidates.clamp(1, AUTO_FREE_MAX_MODELS);
+
+    let mut eligible: Vec<&ProviderModelInfo> = models
+        .iter()
+        .filter(|m| {
+            if !m.is_free || !m.supports_text {
+                return false;
+            }
+            if read_only {
+                true
+            } else {
+                m.supports_tools || m.id.eq_ignore_ascii_case(OPENROUTER_FREE_ROUTER_ID)
+            }
+        })
+        .collect();
+
+    eligible.sort_by(|a, b| {
+        let rank = |m: &ProviderModelInfo| -> u8 {
+            if preferred_first.is_some_and(|p| p == m.id) {
+                0
+            } else if m.id.eq_ignore_ascii_case(OPENROUTER_FREE_ROUTER_ID) {
+                1
+            } else if m.supports_tools {
+                2
+            } else {
+                3
+            }
+        };
+
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| b.context_length.unwrap_or(0).cmp(&a.context_length.unwrap_or(0)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut active: Vec<String> = Vec::new();
+    let mut cooled: Vec<(Instant, String)> = Vec::new();
+
+    for m in eligible {
+        match cooldowns.get(&m.id) {
+            Some(expires_at) if *expires_at > now => cooled.push((*expires_at, m.id.clone())),
+            _ => active.push(m.id.clone()),
+        }
+    }
+
+    if !active.is_empty() {
+        active.truncate(limit);
+        return active;
+    }
+
+    if !cooled.is_empty() {
+        cooled.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return cooled.into_iter().take(limit).map(|(_, id)| id).collect();
+    }
+
+    vec![OPENROUTER_FREE_ROUTER_ID.to_string()]
 }
 
 pub fn is_failover_http_or_json_error(status: u16, body: &str) -> Option<&'static str> {
@@ -506,10 +1040,169 @@ pub fn is_failover_http_or_json_error(status: u16, body: &str) -> Option<&'stati
     None
 }
 
+/// Hard key/billing/auth failures that require API key rotation rather than model rotation.
+fn is_hard_key_error(status: u16, body: &str) -> Option<&'static str> {
+    match status {
+        401 => return Some("Chave invalida (HTTP 401)"),
+        402 => return Some("Creditos insuficientes (HTTP 402)"),
+        403 => return Some("Acesso negado (HTTP 403)"),
+        _ => {}
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let err_obj = val.get("error").unwrap_or(&val);
+        if let Some(code_num) = err_obj.get("code").and_then(|c| c.as_u64()) {
+            match code_num {
+                401 => return Some("Chave invalida (401)"),
+                402 => return Some("Creditos insuficientes (402)"),
+                403 => return Some("Acesso negado (403)"),
+                _ => {}
+            }
+        }
+        let combined = format!(
+            "{} {} {}",
+            err_obj.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+            err_obj.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+            err_obj.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+        )
+        .to_lowercase();
+
+        if combined.contains("insufficient_credits")
+            || combined.contains("payment required")
+            || combined.contains("billing")
+        {
+            return Some("Creditos insuficientes");
+        }
+        if combined.contains("invalid_api_key")
+            || combined.contains("api key not valid")
+            || combined.contains("unauthenticated")
+            || combined.contains("incorrect api key")
+        {
+            return Some("Chave de API invalida");
+        }
+        if combined.contains("permission_denied") || combined.contains("forbidden") {
+            return Some("Permissao negada");
+        }
+    }
+
+    None
+}
+
+/// Distinguishes account/key-scoped 429 quota errors from upstream free-model rate limits.
+fn is_account_level_429(status: u16, body: &str) -> bool {
+    let lower = body.to_lowercase();
+    let is_429 = status == 429
+        || serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.get("code")).and_then(|c| c.as_u64()))
+            == Some(429);
+
+    if !is_429 {
+        return false;
+    }
+
+    if lower.contains("upstream") || lower.contains("provider returned error") {
+        return false;
+    }
+
+    lower.contains("api key")
+        || lower.contains("key limit")
+        || lower.contains("account")
+        || lower.contains("credits")
+        || lower.contains("daily limit")
+        || lower.contains("free-models-per-day")
+        || lower.contains("user rate limit")
+}
+
+/// Classifies errors that should trigger Auto-Free rotation to the next free OpenRouter model.
+pub fn classify_auto_free_model_error(status: u16, body: &str) -> Option<&'static str> {
+    let effective_code = if status == 0 || (200..300).contains(&status) {
+        serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_u64())
+            })
+            .unwrap_or(0) as u16
+    } else {
+        status
+    };
+
+    match effective_code {
+        429 => return Some("atingiu limite (HTTP 429)"),
+        404 => return Some("indisponivel (HTTP 404)"),
+        500 => return Some("erro interno (HTTP 500)"),
+        502 => return Some("indisponivel (HTTP 502)"),
+        503 => return Some("sobrecarregado/indisponivel (HTTP 503)"),
+        400 => {
+            let lower = body.to_lowercase();
+            let unsupported = [
+                "tool",
+                "tools",
+                "function",
+                "tool_choice",
+                "unsupported",
+                "not supported",
+                "does not support",
+                "no endpoints",
+                "provider returned error",
+                "invalid parameter",
+                "unknown parameter",
+            ];
+            if unsupported.iter().any(|p| lower.contains(p)) {
+                return Some("nao suporta ferramentas/parametros (HTTP 400)");
+            }
+        }
+        _ => {}
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(err_obj) = val.get("error") {
+            let msg = err_obj
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if msg.contains("rate limit")
+                || msg.contains("rate_limit")
+                || msg.contains("temporarily rate-limited")
+            {
+                return Some("atingiu limite");
+            }
+            if msg.contains("no endpoints found") || msg.contains("model not found") {
+                return Some("indisponivel");
+            }
+            if msg.contains("does not support tool")
+                || msg.contains("tools are not supported")
+                || msg.contains("unsupported parameter")
+            {
+                return Some("nao suporta ferramentas/parametros");
+            }
+        }
+    }
+
+    None
+}
+
 /// Core failover (key rotation with wrap-around) + cross-provider fallback state machine.
 /// Never exposes raw API key strings in notices or error messages.
+#[cfg(test)]
 pub async fn call_with_failover_and_fallback<F, Fut>(
     ai_settings: &AiSettings,
+    caller: F,
+) -> Result<FailoverSuccess, FailoverFailure>
+where
+    F: FnMut(String, String, String) -> Fut,
+    Fut: Future<Output = ProviderHttpOutcome>,
+{
+    call_with_failover_fallback_and_autofree(ai_settings, &[], caller).await
+}
+
+/// Generalized failover + cross-provider fallback + OpenRouter Auto-Free rotation engine.
+pub async fn call_with_failover_fallback_and_autofree<F, Fut>(
+    ai_settings: &AiSettings,
+    auto_free_candidates: &[String],
     mut caller: F,
 ) -> Result<FailoverSuccess, FailoverFailure>
 where
@@ -530,8 +1223,9 @@ where
 
     let mut notices: Vec<String> = Vec::new();
     let mut persisted_key_indices: Vec<(String, usize)> = Vec::new();
+    let mut cooldown_models: Vec<String> = Vec::new();
     let mut last_error = String::from(
-        "Nenhuma chave de API configurada. Abra Configuracoes > Inteligencia Artificial para adicionar sua chave.",
+        "Nenhuma chave de API configurada. Abra Configuracoes > IA para adicionar sua chave.",
     );
 
     let total_providers = providers_to_try.len();
@@ -539,18 +1233,24 @@ where
     for (prov_pos, prov_id) in providers_to_try.iter().enumerate() {
         let cfg = ai_settings.provider_config(prov_id);
         let keys = &cfg.api_keys;
-        let model = cfg.model.clone();
         let label = provider_label(prov_id);
+        let use_auto_free = *prov_id == "openrouter" && ai_settings.openrouter_auto_free;
 
         if keys.is_empty() {
             if prov_pos + 1 < total_providers {
                 let next_prov = providers_to_try[prov_pos + 1];
                 let next_cfg = ai_settings.provider_config(next_prov);
+                let next_model_label =
+                    if next_prov == "openrouter" && ai_settings.openrouter_auto_free {
+                        "Auto-Free"
+                    } else {
+                        next_cfg.model.as_str()
+                    };
                 notices.push(format!(
                     "Nenhuma chave configurada em {}; alternando automaticamente para {} ({}).",
                     label,
                     provider_label(next_prov),
-                    next_cfg.model
+                    next_model_label
                 ));
             }
             continue;
@@ -559,93 +1259,316 @@ where
         let key_count = keys.len();
         let start_idx = cfg.active_key_index % key_count;
 
-        for offset in 0..key_count {
-            let idx = (start_idx + offset) % key_count;
-            let api_key = &keys[idx];
-            let outcome = caller((*prov_id).to_string(), api_key.clone(), model.clone()).await;
+        if use_auto_free {
+            let candidates: Vec<String> = if auto_free_candidates.is_empty() {
+                vec![OPENROUTER_FREE_ROUTER_ID.to_string()]
+            } else {
+                auto_free_candidates
+                    .iter()
+                    .take(AUTO_FREE_MAX_MODELS)
+                    .cloned()
+                    .collect()
+            };
 
-            if outcome.network_error.is_none() && (200..300).contains(&outcome.status) {
-                match serde_json::from_str::<Value>(&outcome.body) {
-                    Ok(parsed_json) => {
-                        // Some OpenAI-compatible gateways return HTTP 200 with an error JSON envelope
-                        if parsed_json.get("error").is_some()
-                            && parsed_json.get("choices").is_none()
-                        {
-                            let reason = is_failover_http_or_json_error(outcome.status, &outcome.body)
-                                .unwrap_or("Erro retornado pela API");
-                            last_error = format!(
-                                "{} ({} • Chave #{})",
-                                reason,
-                                label,
-                                idx + 1
-                            );
+            let mut key_offset = 0usize;
+            let mut model_idx = 0usize;
 
-                            if offset + 1 < key_count {
-                                let next_idx = (idx + 1) % key_count;
-                                persisted_key_indices.push(((*prov_id).to_string(), next_idx));
-                                notices.push(format!(
-                                    "{} na chave #{} ({}), alternando para a chave #{}",
-                                    reason,
-                                    idx + 1,
-                                    label,
-                                    next_idx + 1
-                                ));
-                                continue;
+            while model_idx < candidates.len() && key_offset < key_count {
+                let idx = (start_idx + key_offset) % key_count;
+                let api_key = &keys[idx];
+                let candidate_model = &candidates[model_idx];
+                let outcome =
+                    caller((*prov_id).to_string(), api_key.clone(), candidate_model.clone()).await;
+
+                if outcome.network_error.is_none() && (200..300).contains(&outcome.status) {
+                    match serde_json::from_str::<Value>(&outcome.body) {
+                        Ok(parsed_json) => {
+                            if parsed_json.get("error").is_some()
+                                && parsed_json.get("choices").is_none()
+                            {
+                                // HTTP 200 with error envelope
+                                if let Some(key_reason) =
+                                    is_hard_key_error(outcome.status, &outcome.body)
+                                {
+                                    last_error = format!(
+                                        "{} em {} (Chave #{})",
+                                        key_reason,
+                                        label,
+                                        idx + 1
+                                    );
+                                    if key_offset + 1 < key_count {
+                                        let next_idx = (idx + 1) % key_count;
+                                        persisted_key_indices
+                                            .push(((*prov_id).to_string(), next_idx));
+                                        notices.push(format!(
+                                            "{} na chave #{} ({}), alternando para a chave #{}",
+                                            key_reason,
+                                            idx + 1,
+                                            label,
+                                            next_idx + 1
+                                        ));
+                                        key_offset += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+
+                                if is_account_level_429(outcome.status, &outcome.body)
+                                    && key_offset + 1 < key_count
+                                {
+                                    let next_idx = (idx + 1) % key_count;
+                                    persisted_key_indices.push(((*prov_id).to_string(), next_idx));
+                                    notices.push(format!(
+                                        "Limite de conta atingido na chave #{} ({}), alternando para a chave #{}",
+                                        idx + 1,
+                                        label,
+                                        next_idx + 1
+                                    ));
+                                    key_offset += 1;
+                                    continue;
+                                }
+
+                                if let Some(model_reason) =
+                                    classify_auto_free_model_error(outcome.status, &outcome.body)
+                                {
+                                    cooldown_models.push(candidate_model.clone());
+                                    last_error = format!(
+                                        "Modelo {} {} ({})",
+                                        candidate_model, model_reason, label
+                                    );
+                                    if model_idx + 1 < candidates.len() {
+                                        let next_model = &candidates[model_idx + 1];
+                                        notices.push(format!(
+                                            "Modelo {} {}, alternando para {} (free).",
+                                            candidate_model, model_reason, next_model
+                                        ));
+                                        model_idx += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+
+                                let snippet = extract_error_summary(&outcome.body, keys);
+                                last_error = format!(
+                                    "Erro em {} ({}): {}",
+                                    label, candidate_model, snippet
+                                );
+                                break;
                             }
+
+                            if idx != start_idx {
+                                persisted_key_indices.push(((*prov_id).to_string(), idx));
+                            }
+                            let effective_model = parsed_json
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| candidate_model.clone());
+
+                            return Ok(FailoverSuccess {
+                                provider: (*prov_id).to_string(),
+                                model: effective_model,
+                                active_key_index: idx,
+                                body_json: parsed_json,
+                                notices,
+                                persisted_key_indices,
+                                cooldown_models,
+                                used_auto_free: true,
+                            });
+                        }
+                        Err(err) => {
+                            last_error = format!("Resposta JSON invalida de {}: {}", label, err);
                             break;
                         }
-
-                        if idx != start_idx {
-                            persisted_key_indices.push(((*prov_id).to_string(), idx));
-                        }
-                        return Ok(FailoverSuccess {
-                            provider: (*prov_id).to_string(),
-                            model,
-                            active_key_index: idx,
-                            body_json: parsed_json,
-                            notices,
-                            persisted_key_indices,
-                        });
-                    }
-                    Err(err) => {
-                        last_error = format!("Resposta JSON invalida de {}: {}", label, err);
-                        break;
                     }
                 }
-            }
 
-            if let Some(net_err) = outcome.network_error {
-                last_error = format!(
-                    "Falha de rede ao consultar {}: {}",
-                    label,
-                    scrub_secret(&net_err, keys)
-                );
-                break;
-            }
-
-            if let Some(reason) = is_failover_http_or_json_error(outcome.status, &outcome.body) {
-                last_error = format!("{} em {} (Chave #{})", reason, label, idx + 1);
-                if offset + 1 < key_count {
-                    let next_idx = (idx + 1) % key_count;
-                    persisted_key_indices.push(((*prov_id).to_string(), next_idx));
-                    notices.push(format!(
-                        "{} na chave #{} ({}), alternando para a chave #{}",
-                        reason,
-                        idx + 1,
+                if let Some(net_err) = outcome.network_error {
+                    last_error = format!(
+                        "Falha de rede ao consultar {}: {}",
                         label,
-                        next_idx + 1
-                    ));
-                    continue;
+                        scrub_secret(&net_err, keys)
+                    );
+                    break;
                 }
-                // All keys for this provider failed
-                break;
-            } else {
+
+                // 1) Hard API key/billing errors (401/402/403) -> rotate API key, not model
+                if let Some(key_reason) = is_hard_key_error(outcome.status, &outcome.body) {
+                    last_error = format!("{} em {} (Chave #{})", key_reason, label, idx + 1);
+                    if key_offset + 1 < key_count {
+                        let next_idx = (idx + 1) % key_count;
+                        persisted_key_indices.push(((*prov_id).to_string(), next_idx));
+                        notices.push(format!(
+                            "{} na chave #{} ({}), alternando para a chave #{}",
+                            key_reason,
+                            idx + 1,
+                            label,
+                            next_idx + 1
+                        ));
+                        key_offset += 1;
+                        continue;
+                    }
+                    break;
+                }
+
+                // 2) Account-level 429 -> rotate API key first if another key exists
+                if is_account_level_429(outcome.status, &outcome.body) {
+                    last_error = format!(
+                        "Limite de conta atingido (HTTP 429) em {} (Chave #{})",
+                        label,
+                        idx + 1
+                    );
+                    if key_offset + 1 < key_count {
+                        let next_idx = (idx + 1) % key_count;
+                        persisted_key_indices.push(((*prov_id).to_string(), next_idx));
+                        notices.push(format!(
+                            "Limite de conta atingido na chave #{} ({}), alternando para a chave #{}",
+                            idx + 1,
+                            label,
+                            next_idx + 1
+                        ));
+                        key_offset += 1;
+                        continue;
+                    }
+                    break;
+                }
+
+                // 3) Model-level rotatable errors (429/404/500/502/503 or 400 unsupported tools/params)
+                if let Some(model_reason) =
+                    classify_auto_free_model_error(outcome.status, &outcome.body)
+                {
+                    cooldown_models.push(candidate_model.clone());
+                    last_error = format!(
+                        "Modelo {} {} ({})",
+                        candidate_model, model_reason, label
+                    );
+                    if model_idx + 1 < candidates.len() {
+                        let next_model = &candidates[model_idx + 1];
+                        notices.push(format!(
+                            "Modelo {} {}, alternando para {} (free).",
+                            candidate_model, model_reason, next_model
+                        ));
+                        model_idx += 1;
+                        continue;
+                    }
+                    last_error = format!(
+                        "Todos os {} modelos gratuitos tentados na OpenRouter falharam (ultimo: {} — {}).",
+                        candidates.len(),
+                        candidate_model,
+                        model_reason
+                    );
+                    break;
+                }
+
+                // 4) Other non-rotatable errors
                 let snippet = extract_error_summary(&outcome.body, keys);
                 last_error = format!(
                     "Erro HTTP {} em {} ({}): {}",
-                    outcome.status, label, model, snippet
+                    outcome.status, label, candidate_model, snippet
                 );
                 break;
+            }
+        } else {
+            let model = cfg.model.clone();
+
+            for offset in 0..key_count {
+                let idx = (start_idx + offset) % key_count;
+                let api_key = &keys[idx];
+                let outcome = caller((*prov_id).to_string(), api_key.clone(), model.clone()).await;
+
+                if outcome.network_error.is_none() && (200..300).contains(&outcome.status) {
+                    match serde_json::from_str::<Value>(&outcome.body) {
+                        Ok(parsed_json) => {
+                            // Some OpenAI-compatible gateways return HTTP 200 with an error JSON envelope
+                            if parsed_json.get("error").is_some()
+                                && parsed_json.get("choices").is_none()
+                            {
+                                let reason =
+                                    is_failover_http_or_json_error(outcome.status, &outcome.body)
+                                        .unwrap_or("Erro retornado pela API");
+                                last_error =
+                                    format!("{} ({} • Chave #{})", reason, label, idx + 1);
+
+                                if offset + 1 < key_count {
+                                    let next_idx = (idx + 1) % key_count;
+                                    persisted_key_indices.push(((*prov_id).to_string(), next_idx));
+                                    notices.push(format!(
+                                        "{} na chave #{} ({}), alternando para a chave #{}",
+                                        reason,
+                                        idx + 1,
+                                        label,
+                                        next_idx + 1
+                                    ));
+                                    continue;
+                                }
+                                break;
+                            }
+
+                            if idx != start_idx {
+                                persisted_key_indices.push(((*prov_id).to_string(), idx));
+                            }
+                            let effective_model = parsed_json
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| model.clone());
+
+                            return Ok(FailoverSuccess {
+                                provider: (*prov_id).to_string(),
+                                model: effective_model,
+                                active_key_index: idx,
+                                body_json: parsed_json,
+                                notices,
+                                persisted_key_indices,
+                                cooldown_models,
+                                used_auto_free: false,
+                            });
+                        }
+                        Err(err) => {
+                            last_error = format!("Resposta JSON invalida de {}: {}", label, err);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(net_err) = outcome.network_error {
+                    last_error = format!(
+                        "Falha de rede ao consultar {}: {}",
+                        label,
+                        scrub_secret(&net_err, keys)
+                    );
+                    break;
+                }
+
+                if let Some(reason) = is_failover_http_or_json_error(outcome.status, &outcome.body)
+                {
+                    last_error = format!("{} em {} (Chave #{})", reason, label, idx + 1);
+                    if offset + 1 < key_count {
+                        let next_idx = (idx + 1) % key_count;
+                        persisted_key_indices.push(((*prov_id).to_string(), next_idx));
+                        notices.push(format!(
+                            "{} na chave #{} ({}), alternando para a chave #{}",
+                            reason,
+                            idx + 1,
+                            label,
+                            next_idx + 1
+                        ));
+                        continue;
+                    }
+                    // All keys for this provider failed
+                    break;
+                } else {
+                    let snippet = extract_error_summary(&outcome.body, keys);
+                    last_error = format!(
+                        "Erro HTTP {} em {} ({}): {}",
+                        outcome.status, label, model, snippet
+                    );
+                    break;
+                }
             }
         }
 
@@ -653,12 +1576,18 @@ where
         if prov_pos + 1 < total_providers {
             let next_prov = providers_to_try[prov_pos + 1];
             let next_cfg = ai_settings.provider_config(next_prov);
+            let next_model_label = if next_prov == "openrouter" && ai_settings.openrouter_auto_free
+            {
+                "Auto-Free"
+            } else {
+                next_cfg.model.as_str()
+            };
             notices.push(format!(
                 "Falha no provedor {} ({}); alternando automaticamente para {} ({}).",
                 label,
                 last_error,
                 provider_label(next_prov),
-                next_cfg.model
+                next_model_label
             ));
         }
     }
@@ -667,6 +1596,7 @@ where
         message: last_error,
         notices,
         persisted_key_indices,
+        cooldown_models,
     })
 }
 
@@ -1480,5 +2410,337 @@ mod tests {
         let fallback_ro = compose_full_system_prompt("   ", &ctx, true, false);
         assert!(fallback_ro.contains(DEFAULT_AI_SYSTEM_PROMPT));
         assert!(fallback_ro.contains("MODO SOMENTE LEITURA ATIVO"));
+    }
+
+    #[test]
+    fn openrouter_parser_identifies_free_tools_text_and_sorts_free_first() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": "openai/gpt-4o-mini",
+                    "name": "OpenAI GPT-4o Mini",
+                    "context_length": 128000,
+                    "pricing": { "prompt": "0.00000015", "completion": "0.0000006" },
+                    "supported_parameters": ["tools", "temperature"],
+                    "architecture": { "modality": "text+image->text" }
+                },
+                {
+                    "id": "meta-llama/llama-3.3-70b-instruct:free",
+                    "name": "Llama 3.3 70B Instruct (free)",
+                    "context_length": 131072,
+                    "pricing": { "prompt": "0", "completion": "0" },
+                    "supported_parameters": ["tools", "top_p"],
+                    "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] }
+                },
+                {
+                    "id": "qwen/qwen-zero-priced",
+                    "name": "Qwen Zero Priced",
+                    "context_length": 32768,
+                    "pricing": { "prompt": "0.0000", "completion": "0" },
+                    "supported_parameters": ["temperature"],
+                    "architecture": { "modality": "text->text" }
+                },
+                {
+                    "id": "openrouter/free",
+                    "name": "Free Models Router",
+                    "context_length": 200000,
+                    "pricing": { "prompt": "0", "completion": "0" },
+                    "supported_parameters": ["tools"],
+                    "architecture": { "modality": "text->text" }
+                },
+                {
+                    "id": "stability/image-gen:free",
+                    "name": "Image Only Free",
+                    "context_length": 4096,
+                    "pricing": { "prompt": "0", "completion": "0" },
+                    "supported_parameters": [],
+                    "architecture": { "input_modalities": ["text"], "output_modalities": ["image"] }
+                }
+            ]
+        })
+        .to_string();
+
+        let models = parse_openrouter_models_json(&payload).expect("should parse openrouter json");
+        assert_eq!(models.len(), 5);
+
+        // openrouter/free highlighted first among free models, paid model last
+        assert_eq!(models[0].id, "openrouter/free");
+        assert!(models[0].is_free && models[0].supports_tools && models[0].supports_text);
+
+        let llama = models.iter().find(|m| m.id.contains("llama-3.3")).unwrap();
+        assert!(llama.is_free);
+        assert!(llama.supports_tools);
+        assert!(llama.supports_text);
+        assert_eq!(llama.context_length, Some(131072));
+
+        let qwen = models.iter().find(|m| m.id == "qwen/qwen-zero-priced").unwrap();
+        assert!(qwen.is_free);
+        assert!(!qwen.supports_tools);
+        assert!(qwen.supports_text);
+
+        let img = models.iter().find(|m| m.id == "stability/image-gen:free").unwrap();
+        assert!(img.is_free);
+        assert!(!img.supports_text);
+
+        let paid = models.last().unwrap();
+        assert_eq!(paid.id, "openai/gpt-4o-mini");
+        assert!(!paid.is_free);
+        assert!(paid.supports_tools);
+    }
+
+    #[test]
+    fn gemini_parser_filters_generate_content_and_strips_models_prefix() {
+        let payload = json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-flash",
+                    "displayName": "Gemini 2.5 Flash",
+                    "inputTokenLimit": 1048576,
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "displayName": "Text Embedding 004",
+                    "inputTokenLimit": 2048,
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "displayName": "Gemini 2.5 Pro",
+                    "inputTokenLimit": 2097152,
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ]
+        })
+        .to_string();
+
+        let models = parse_gemini_models_json(&payload).expect("should parse gemini models");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-2.5-flash");
+        assert_eq!(models[0].name, "Gemini 2.5 Flash");
+        assert!(models[0].is_free);
+        assert!(models[0].supports_tools);
+        assert_eq!(models[0].context_length, Some(1048576));
+
+        assert_eq!(models[1].id, "gemini-2.5-pro");
+        assert!(!models[1].id.starts_with("models/"));
+        assert!(models[1].is_free);
+    }
+
+    #[test]
+    fn auto_free_candidate_selector_respects_tools_readonly_cooldown_and_cap() {
+        let now = Instant::now();
+        let models = vec![
+            ProviderModelInfo {
+                id: "openrouter/free".to_string(),
+                name: "OpenRouter Free".to_string(),
+                is_free: true,
+                supports_tools: true,
+                context_length: Some(200_000),
+                supports_text: true,
+            },
+            ProviderModelInfo {
+                id: "vendor/tool-a:free".to_string(),
+                name: "Tool A".to_string(),
+                is_free: true,
+                supports_tools: true,
+                context_length: Some(128_000),
+                supports_text: true,
+            },
+            ProviderModelInfo {
+                id: "vendor/notools-b:free".to_string(),
+                name: "No Tools B".to_string(),
+                is_free: true,
+                supports_tools: false,
+                context_length: Some(64_000),
+                supports_text: true,
+            },
+            ProviderModelInfo {
+                id: "vendor/audio-only:free".to_string(),
+                name: "Audio Only".to_string(),
+                is_free: true,
+                supports_tools: true,
+                context_length: Some(32_000),
+                supports_text: false,
+            },
+            ProviderModelInfo {
+                id: "vendor/paid-pro".to_string(),
+                name: "Paid Pro".to_string(),
+                is_free: false,
+                supports_tools: true,
+                context_length: Some(200_000),
+                supports_text: true,
+            },
+        ];
+
+        // Read-only OFF: excludes non-tool model, audio-only model, and paid model
+        let mut cooldowns = HashMap::new();
+        let active_tools =
+            select_auto_free_candidates(&models, false, &cooldowns, now, None, AUTO_FREE_MAX_MODELS);
+        assert_eq!(active_tools, vec!["openrouter/free", "vendor/tool-a:free"]);
+
+        // Read-only ON: includes text free model without tools, still excludes audio-only & paid
+        let active_ro =
+            select_auto_free_candidates(&models, true, &cooldowns, now, None, AUTO_FREE_MAX_MODELS);
+        assert_eq!(
+            active_ro,
+            vec!["openrouter/free", "vendor/tool-a:free", "vendor/notools-b:free"]
+        );
+
+        // Put openrouter/free in cooldown -> skipped in favor of healthy tool-a:free
+        cooldowns.insert("openrouter/free".to_string(), now + Duration::from_secs(120));
+        let after_cd =
+            select_auto_free_candidates(&models, false, &cooldowns, now, None, AUTO_FREE_MAX_MODELS);
+        assert_eq!(after_cd, vec!["vendor/tool-a:free"]);
+    }
+
+    #[tokio::test]
+    async fn auto_free_rotates_on_429_404_unsupported_tools_and_records_cooldowns() {
+        let settings = AiSettings {
+            provider: "openrouter".to_string(),
+            openrouter: AiProviderConfig {
+                api_keys: vec!["sk-or-free-key".to_string()],
+                active_key_index: 0,
+                model: "openai/gpt-4o-mini".to_string(),
+            },
+            gemini: AiProviderConfig {
+                api_keys: vec![],
+                active_key_index: 0,
+                model: "gemini-2.5-flash".to_string(),
+            },
+            auto_fallback: true,
+            openrouter_auto_free: true,
+            ..AiSettings::default()
+        };
+
+        let candidates = vec![
+            "model-a:free".to_string(),
+            "model-b:free".to_string(),
+            "model-c:free".to_string(),
+            "model-d:free".to_string(),
+        ];
+
+        let tried = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tried_ref = Arc::clone(&tried);
+
+        let result = call_with_failover_fallback_and_autofree(
+            &settings,
+            &candidates,
+            move |_prov, _key, model| {
+                let log = Arc::clone(&tried_ref);
+                async move {
+                    log.lock().unwrap().push(model.clone());
+                    match model.as_str() {
+                        "model-a:free" => ProviderHttpOutcome {
+                            status: 429,
+                            body: r#"{"error":{"code":429,"message":"Provider returned error: temporarily rate-limited upstream"}}"#.to_string(),
+                            network_error: None,
+                        },
+                        "model-b:free" => ProviderHttpOutcome {
+                            status: 404,
+                            body: r#"{"error":{"code":404,"message":"No endpoints found for model-b:free"}}"#.to_string(),
+                            network_error: None,
+                        },
+                        "model-c:free" => ProviderHttpOutcome {
+                            status: 400,
+                            body: r#"{"error":{"code":400,"message":"This model does not support tools parameter"}}"#.to_string(),
+                            network_error: None,
+                        },
+                        _ => ProviderHttpOutcome {
+                            status: 200,
+                            body: json!({
+                                "model": "model-d:free",
+                                "choices": [{
+                                    "message": { "role": "assistant", "content": "OK via D" }
+                                }]
+                            })
+                            .to_string(),
+                            network_error: None,
+                        },
+                    }
+                }
+            },
+        )
+        .await
+        .expect("Auto-Free should rotate to model-d:free");
+
+        assert!(result.used_auto_free);
+        assert_eq!(result.provider, "openrouter");
+        assert_eq!(result.model, "model-d:free");
+        assert_eq!(
+            *tried.lock().unwrap(),
+            vec!["model-a:free", "model-b:free", "model-c:free", "model-d:free"]
+        );
+        assert_eq!(
+            result.cooldown_models,
+            vec!["model-a:free", "model-b:free", "model-c:free"]
+        );
+        assert_eq!(result.notices.len(), 3);
+        assert!(result.notices[0].contains("model-a:free") && result.notices[0].contains("model-b:free"));
+        assert!(result.notices[1].contains("model-b:free") && result.notices[1].contains("model-c:free"));
+        assert!(result.notices[2].contains("model-c:free") && result.notices[2].contains("model-d:free"));
+    }
+
+    #[tokio::test]
+    async fn auto_free_rotates_keys_on_401_and_falls_back_to_gemini_when_all_free_fail() {
+        let settings = AiSettings {
+            provider: "openrouter".to_string(),
+            openrouter: AiProviderConfig {
+                api_keys: vec!["sk-or-bad".to_string(), "sk-or-good".to_string()],
+                active_key_index: 0,
+                model: "openai/gpt-4o-mini".to_string(),
+            },
+            gemini: AiProviderConfig {
+                api_keys: vec!["AIza-backup".to_string()],
+                active_key_index: 0,
+                model: "gemini-2.5-flash".to_string(),
+            },
+            auto_fallback: true,
+            openrouter_auto_free: true,
+            ..AiSettings::default()
+        };
+
+        let candidates = vec!["free-1:free".to_string(), "free-2:free".to_string()];
+
+        let result = call_with_failover_fallback_and_autofree(
+            &settings,
+            &candidates,
+            |prov, key, model| async move {
+                if prov == "openrouter" {
+                    if key == "sk-or-bad" {
+                        // Bad key should trigger key rotation, not model cooldown
+                        return ProviderHttpOutcome {
+                            status: 401,
+                            body: r#"{"error":{"code":401,"message":"Invalid API key"}}"#.to_string(),
+                            network_error: None,
+                        };
+                    }
+                    // Good key, but both free models return 503 -> exhausts OpenRouter -> Gemini fallback
+                    ProviderHttpOutcome {
+                        status: 503,
+                        body: format!(r#"{{"error":{{"code":503,"message":"{} overloaded"}}}}"#, model),
+                        network_error: None,
+                    }
+                } else {
+                    assert_eq!(prov, "gemini");
+                    assert_eq!(model, "gemini-2.5-flash");
+                    ok_completion("Respondido pelo fallback Gemini")
+                }
+            },
+        )
+        .await
+        .expect("should rotate key then fallback to Gemini");
+
+        assert_eq!(result.provider, "gemini");
+        assert_eq!(result.model, "gemini-2.5-flash");
+        assert!(!result.used_auto_free);
+        assert_eq!(result.cooldown_models, vec!["free-1:free", "free-2:free"]);
+        assert_eq!(
+            result.persisted_key_indices,
+            vec![("openrouter".to_string(), 1)]
+        );
+        assert!(result.notices.iter().any(|n| n.contains("chave #1") && n.contains("chave #2")));
+        assert!(result.notices.iter().any(|n| n.contains("free-1:free") && n.contains("free-2:free")));
+        assert!(result.notices.iter().any(|n| n.contains("Google Gemini")));
     }
 }

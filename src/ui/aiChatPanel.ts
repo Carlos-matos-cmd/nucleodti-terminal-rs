@@ -1,6 +1,6 @@
 import { aiChatSend, aiResolveApproval } from "../api";
 import { icons } from "../icons";
-import type { AiChatEvent, AiHistoryMessage, AiSettings, Host } from "../types";
+import type { AiChatEvent, AiHistoryMessage, AiProviderId, AiSettings, Host } from "../types";
 import { escapeHtml, notifyModalClosed, showToast } from "./modal";
 
 type ChatFeedItem =
@@ -24,6 +24,8 @@ interface SessionChatState {
   activeRequestId: string | null;
   readOnly: boolean;
   userToggledReadOnly: boolean;
+  lastUsedProvider: AiProviderId | null;
+  lastUsedModel: string | null;
 }
 
 export interface AiChatPanelCallbacks {
@@ -190,6 +192,8 @@ export class AiChatPanel {
   private messagesEl!: HTMLElement;
   private composerInput!: HTMLTextAreaElement;
   private sendBtn!: HTMLButtonElement;
+  private footerDotEl!: HTMLElement;
+  private footerModelTextEl!: HTMLElement;
 
   constructor(aiSettings: AiSettings, callbacks: AiChatPanelCallbacks) {
     this.aiSettings = aiSettings;
@@ -223,7 +227,7 @@ export class AiChatPanel {
           </div>
         </div>
         <div class="side-panel__header-actions">
-          <button type="button" class="icon-btn icon-btn--xs" id="btn-ai-config" title="Configurar provedor, prompt e chaves de IA">${icons.key}</button>
+          <button type="button" class="icon-btn icon-btn--xs" id="btn-ai-config" title="Configurar provedor, modelos, prompt e chaves de IA">${icons.key}</button>
           <button type="button" class="icon-btn icon-btn--xs" id="btn-ai-clear" title="Limpar conversa desta aba">${icons.trash}</button>
           <button type="button" class="icon-btn" id="btn-ai-close" title="Ocultar Chat IA">${icons.close}</button>
         </div>
@@ -232,7 +236,7 @@ export class AiChatPanel {
       <div class="ai-chat-bar">
         <div class="ai-chat-bar__meta">
           <span class="badge badge--os badge--compact" id="ai-chat-os">Auto</span>
-          <button type="button" class="ai-provider-pill" id="ai-chat-provider" title="Clique para gerenciar chaves de IA"></button>
+          <button type="button" class="ai-provider-pill" id="ai-chat-provider" title="Clique para configurar modelos e chaves de IA"></button>
         </div>
         <label class="ai-readonly-toggle" title="Quando ativo, bloqueia qualquer execucao automatica na sessao SSH; apenas sugere comandos com botao de copiar">
           <input type="checkbox" id="ai-readonly-checkbox" ${this.aiSettings.defaultReadOnlyMode ? "checked" : ""} />
@@ -254,6 +258,11 @@ export class AiChatPanel {
           <span class="btn__icon">${icons.send}</span>
         </button>
       </form>
+
+      <div class="ai-chat-footer" id="ai-chat-footer">
+        <span class="ai-chat-footer__dot" id="ai-footer-dot"></span>
+        <span class="ai-chat-footer__text" id="ai-footer-model-text"></span>
+      </div>
     `;
 
     this.headerSubtitleEl = this.rootEl.querySelector<HTMLElement>("#ai-chat-subtitle")!;
@@ -263,6 +272,8 @@ export class AiChatPanel {
     this.messagesEl = this.rootEl.querySelector<HTMLElement>("#ai-chat-messages")!;
     this.composerInput = this.rootEl.querySelector<HTMLTextAreaElement>("#ai-chat-input")!;
     this.sendBtn = this.rootEl.querySelector<HTMLButtonElement>("#btn-ai-send")!;
+    this.footerDotEl = this.rootEl.querySelector<HTMLElement>("#ai-footer-dot")!;
+    this.footerModelTextEl = this.rootEl.querySelector<HTMLElement>("#ai-footer-model-text")!;
 
     this.rootEl.querySelector<HTMLButtonElement>("#btn-ai-close")!.addEventListener("click", () => {
       this.callbacks.onClose();
@@ -284,6 +295,8 @@ export class AiChatPanel {
       state.history = [];
       state.readOnly = Boolean(this.aiSettings.defaultReadOnlyMode);
       state.userToggledReadOnly = false;
+      state.lastUsedProvider = null;
+      state.lastUsedModel = null;
       this.syncHeader();
       this.renderMessages();
     });
@@ -376,6 +389,8 @@ export class AiChatPanel {
         activeRequestId: null,
         readOnly: Boolean(this.aiSettings.defaultReadOnlyMode),
         userToggledReadOnly: false,
+        lastUsedProvider: null,
+        lastUsedModel: null,
       };
       this.states.set(sessionId, state);
     }
@@ -396,24 +411,47 @@ export class AiChatPanel {
     }
 
     const isGemini = this.aiSettings.provider === "gemini";
+    const isAutoFree = !isGemini && Boolean(this.aiSettings.openrouterAutoFree);
     const provCfg = isGemini ? this.aiSettings.gemini : this.aiSettings.openrouter;
     const provName = isGemini ? "Gemini" : "OpenRouter";
     const keyCount = provCfg?.apiKeys?.length || 0;
+    const modelSummary = isAutoFree ? "Auto-Free" : provCfg.model;
 
     if (!this.hasAnyConfiguredKey()) {
       this.providerMetaEl.textContent = "Configurar API Key";
       this.providerMetaEl.classList.add("is-warning");
+      this.providerMetaEl.classList.remove("is-autofree");
     } else {
       this.providerMetaEl.textContent =
         keyCount > 0
-          ? `${provName} • ${provCfg.model} (#${(provCfg.activeKeyIndex ?? 0) + 1}/${keyCount})`
+          ? `${provName} • ${modelSummary} (#${(provCfg.activeKeyIndex ?? 0) + 1}/${keyCount})`
           : `${provName} (fallback ativo)`;
       this.providerMetaEl.classList.remove("is-warning");
+      this.providerMetaEl.classList.toggle("is-autofree", isAutoFree);
+    }
+
+    const state = this.currentSessionId ? this.states.get(this.currentSessionId) : null;
+
+    if (state?.lastUsedModel) {
+      const usedProvName = state.lastUsedProvider === "gemini" ? "Gemini" : "OpenRouter";
+      const label = `Ultimo modelo: ${usedProvName} • ${state.lastUsedModel}`;
+      this.footerModelTextEl.textContent = label;
+      this.footerModelTextEl.title = label;
+      this.footerDotEl.classList.add("is-active");
+    } else if (isAutoFree) {
+      const label = "OpenRouter • Modo Auto-Free ativo (aguardando resposta)";
+      this.footerModelTextEl.textContent = label;
+      this.footerModelTextEl.title = label;
+      this.footerDotEl.classList.remove("is-active");
+    } else {
+      const label = `Modelo ativo: ${provName} • ${provCfg.model}`;
+      this.footerModelTextEl.textContent = label;
+      this.footerModelTextEl.title = label;
+      this.footerDotEl.classList.remove("is-active");
     }
 
     this.readOnlyInput.checked = this.getCurrentReadOnly();
 
-    const state = this.currentSessionId ? this.states.get(this.currentSessionId) : null;
     const isBusy = Boolean(state?.busy);
     this.sendBtn.disabled = isBusy;
     this.composerInput.disabled = isBusy;
@@ -527,8 +565,17 @@ export class AiChatPanel {
         void aiResolveApproval(approvalId, approved).catch(() => {});
       });
     } else if (event.kind === "assistant_message" && event.message) {
-      const provName = event.provider === "gemini" ? "Google Gemini" : event.provider === "openrouter" ? "OpenRouter" : "";
+      const provName =
+        event.provider === "gemini"
+          ? "Google Gemini"
+          : event.provider === "openrouter"
+            ? "OpenRouter"
+            : "";
       const meta = provName && event.model ? `${provName} • ${event.model}` : undefined;
+      if (event.model) {
+        state.lastUsedModel = event.model;
+        state.lastUsedProvider = event.provider ?? state.lastUsedProvider ?? this.aiSettings.provider;
+      }
       state.items.push({ kind: "assistant", content: event.message, meta });
       state.history.push({ role: "assistant", content: event.message });
     } else if (event.kind === "error" && event.message) {

@@ -223,6 +223,7 @@ impl Storage {
         current_settings.ai.require_destructive_confirmation =
             incoming_clean.ai.require_destructive_confirmation;
         current_settings.ai.default_read_only_mode = incoming_clean.ai.default_read_only_mode;
+        current_settings.ai.openrouter_auto_free = incoming_clean.ai.openrouter_auto_free;
         current_settings.ai.openrouter.model = incoming_clean.ai.openrouter.model;
         current_settings.ai.gemini.model = incoming_clean.ai.gemini.model;
 
@@ -764,6 +765,41 @@ mod tests {
         assert_eq!(loaded.ai.system_prompt, crate::models::DEFAULT_AI_SYSTEM_PROMPT);
         assert!(loaded.ai.require_destructive_confirmation);
         assert!(!loaded.ai.default_read_only_mode);
+        assert!(!loaded.ai.openrouter_auto_free);
+
+        // Also verify a JSON containing prompt/security fields but missing openrouterAutoFree
+        let without_autofree_json = r#"{
+          "fontSize": 14,
+          "cursorStyle": "bar",
+          "cursorBlink": true,
+          "scrollback": 5000,
+          "connectTimeoutSecs": 15,
+          "ai": {
+            "provider": "openrouter",
+            "openrouter": {
+              "apiKeys": ["sk-or-v4"],
+              "activeKeyIndex": 0,
+              "model": "openai/gpt-4o-mini"
+            },
+            "gemini": {
+              "apiKeys": [],
+              "activeKeyIndex": 0,
+              "model": "gemini-2.5-flash"
+            },
+            "maxIterations": 6,
+            "chatPosition": "right",
+            "autoFallback": true,
+            "systemPrompt": "Prompt personalizado",
+            "requireDestructiveConfirmation": false,
+            "defaultReadOnlyMode": true
+          }
+        }"#;
+        fs::write(dir.join(SETTINGS_FILE), without_autofree_json).unwrap();
+        let loaded_v4 = storage.get_settings().unwrap();
+        assert_eq!(loaded_v4.ai.system_prompt, "Prompt personalizado");
+        assert!(!loaded_v4.ai.require_destructive_confirmation);
+        assert!(loaded_v4.ai.default_read_only_mode);
+        assert!(!loaded_v4.ai.openrouter_auto_free);
 
         // Also verify an even older settings.json with no "ai" object at all
         let ancient_json = r#"{
@@ -778,6 +814,7 @@ mod tests {
         assert_eq!(loaded_ancient.ai.system_prompt, crate::models::DEFAULT_AI_SYSTEM_PROMPT);
         assert!(loaded_ancient.ai.require_destructive_confirmation);
         assert!(!loaded_ancient.ai.default_read_only_mode);
+        assert!(!loaded_ancient.ai.openrouter_auto_free);
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -68,6 +68,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     systemPrompt: "",
     requireDestructiveConfirmation: true,
     defaultReadOnlyMode: false,
+    openrouterAutoFree: false,
   },
 };
 

@@ -16,7 +16,8 @@ use crate::ai::AiManager;
 use crate::models::{
     AiChatRequest, AiPromptPreviewRequest, AppInfo, AppSettings, BackupPreview, BackupSummary,
     Host, HostInput, HostStatusResult, MacroInput, MacroItem, MultiExecHostResult,
-    MultiExecRequest, SftpDirListing, SshConnectRequest, UpdateInfo, DEFAULT_AI_SYSTEM_PROMPT,
+    MultiExecRequest, ProviderModelInfo, SftpDirListing, SshConnectRequest, UpdateInfo,
+    DEFAULT_AI_SYSTEM_PROMPT,
 };
 use crate::ssh::SshManager;
 use crate::storage::Storage;
@@ -278,6 +279,19 @@ fn preview_ai_system_prompt(request: AiPromptPreviewRequest) -> String {
 }
 
 #[tauri::command]
+async fn fetch_provider_models(
+    storage: State<'_, Storage>,
+    ai_manager: State<'_, AiManager>,
+    provider: String,
+    force_refresh: bool,
+    api_key: Option<String>,
+) -> Result<Vec<ProviderModelInfo>, String> {
+    ai_manager
+        .fetch_provider_models(storage.inner(), &provider, force_refresh, api_key)
+        .await
+}
+
+#[tauri::command]
 fn export_backup(
     app: AppHandle,
     storage: State<'_, Storage>,
@@ -354,6 +368,7 @@ pub fn run() {
             ai_resolve_approval,
             get_default_ai_system_prompt,
             preview_ai_system_prompt,
+            fetch_provider_models,
             export_backup,
             preview_backup,
             import_backup,
