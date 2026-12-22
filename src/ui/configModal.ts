@@ -395,7 +395,21 @@ export function openConfigModal(options: ConfigModalOptions): void {
               </div>
             </div>
 
-            <div class="form-field">
+            <div class="form-field form-field--full">
+              <label class="checkbox-row" for="cfg-ai-auto-continue">
+                <input
+                  id="cfg-ai-auto-continue"
+                  type="checkbox"
+                  ${settings.ai.autoContinueUntilDone !== false ? "checked" : ""}
+                />
+                <span>Continuar automaticamente ate concluir (parar apenas ao finalizar, cancelar ou erro de API)</span>
+              </label>
+              <p class="form-hint" id="ai-auto-continue-hint">
+                Protecao anti-loop ativa: pausa com resumo obrigatorio se atingir o teto interno de 30 passos ou se o mesmo comando falhar 3 vezes seguidas.
+              </p>
+            </div>
+
+            <div class="form-field ${settings.ai.autoContinueUntilDone !== false ? "is-disabled" : ""}" id="ai-iterations-field">
               <label class="form-label" for="cfg-ai-iterations">Iteracoes Maximas da IA</label>
               <input
                 id="cfg-ai-iterations"
@@ -404,6 +418,7 @@ export function openConfigModal(options: ConfigModalOptions): void {
                 min="1"
                 max="20"
                 value="${settings.ai.maxIterations ?? 6}"
+                ${settings.ai.autoContinueUntilDone !== false ? "disabled" : ""}
               />
             </div>
 
@@ -582,6 +597,21 @@ export function openConfigModal(options: ConfigModalOptions): void {
   const modelsListEl = backdrop.querySelector<HTMLElement>("#ai-models-list")!;
   const modelsStatusEl = backdrop.querySelector<HTMLElement>("#ai-models-status")!;
   const fallbackHintEl = backdrop.querySelector<HTMLElement>("#ai-fallback-hint")!;
+  const autoContinueCheckbox = backdrop.querySelector<HTMLInputElement>("#cfg-ai-auto-continue")!;
+  const autoContinueHintEl = backdrop.querySelector<HTMLElement>("#ai-auto-continue-hint")!;
+  const iterationsFieldEl = backdrop.querySelector<HTMLElement>("#ai-iterations-field")!;
+  const iterationsInputEl = backdrop.querySelector<HTMLInputElement>("#cfg-ai-iterations")!;
+
+  const syncAutoContinueControls = () => {
+    const enabled = autoContinueCheckbox.checked;
+    iterationsInputEl.disabled = enabled;
+    iterationsFieldEl.classList.toggle("is-disabled", enabled);
+    autoContinueHintEl.textContent = enabled
+      ? "Protecao anti-loop ativa: pausa com resumo obrigatorio se atingir o teto interno de 30 passos ou se o mesmo comando falhar 3 vezes seguidas."
+      : "Modo de limite fixo: a IA pausara com resumo obrigatorio ao atingir o numero de iteracoes abaixo (protecao anti-loop de 3 falhas seguidas continua ativa).";
+  };
+  autoContinueCheckbox.addEventListener("change", syncAutoContinueControls);
+  syncAutoContinueControls();
 
   const promptTextarea = backdrop.querySelector<HTMLTextAreaElement>("#cfg-ai-system-prompt")!;
   const restorePromptBtn = backdrop.querySelector<HTMLButtonElement>("#btn-restore-default-prompt")!;
@@ -1209,6 +1239,7 @@ export function openConfigModal(options: ConfigModalOptions): void {
     const autoFallback = form.querySelector<HTMLInputElement>("#cfg-ai-fallback")!.checked;
     const showAiCommandCards =
       form.querySelector<HTMLInputElement>("#cfg-ai-show-command-cards")!.checked;
+    const autoContinueUntilDone = autoContinueCheckbox.checked;
     const systemPrompt = promptTextarea.value;
     const requireDestructiveConfirmation = requireDestructiveCheckbox.checked;
     const defaultReadOnlyMode = defaultReadOnlyCheckbox.checked;
@@ -1245,6 +1276,7 @@ export function openConfigModal(options: ConfigModalOptions): void {
           defaultReadOnlyMode,
           openrouterAutoFree,
           showAiCommandCards,
+          autoContinueUntilDone,
         },
       });
       closeModal();

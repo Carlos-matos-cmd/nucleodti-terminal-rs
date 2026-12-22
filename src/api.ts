@@ -246,6 +246,16 @@ export async function aiChatSend(request: AiChatRequest): Promise<void> {
   return invoke<void>("ai_chat_send", { request });
 }
 
+export async function aiChatCancel(
+  sessionId: string,
+  requestId?: string | null,
+): Promise<boolean> {
+  return invoke<boolean>("ai_chat_cancel", {
+    sessionId,
+    requestId: requestId ?? null,
+  });
+}
+
 export async function aiResolveApproval(approvalId: string, approved: boolean): Promise<void> {
   return invoke<void>("ai_resolve_approval", { approvalId, approved });
 }

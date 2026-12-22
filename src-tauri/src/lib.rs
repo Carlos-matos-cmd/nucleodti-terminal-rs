@@ -260,6 +260,17 @@ async fn ai_chat_send(
 }
 
 #[tauri::command]
+async fn ai_chat_cancel(
+    ai_manager: State<'_, AiManager>,
+    session_id: String,
+    request_id: Option<String>,
+) -> Result<bool, String> {
+    Ok(ai_manager
+        .cancel_chat(&session_id, request_id.as_deref())
+        .await)
+}
+
+#[tauri::command]
 async fn ai_resolve_approval(
     ai_manager: State<'_, AiManager>,
     approval_id: String,
@@ -372,6 +383,7 @@ pub fn run() {
             sftp_delete,
             exec_multi_host,
             ai_chat_send,
+            ai_chat_cancel,
             ai_resolve_approval,
             get_default_ai_system_prompt,
             preview_ai_system_prompt,

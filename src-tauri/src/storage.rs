@@ -225,6 +225,7 @@ impl Storage {
         current_settings.ai.default_read_only_mode = incoming_clean.ai.default_read_only_mode;
         current_settings.ai.openrouter_auto_free = incoming_clean.ai.openrouter_auto_free;
         current_settings.ai.show_ai_command_cards = incoming_clean.ai.show_ai_command_cards;
+        current_settings.ai.auto_continue_until_done = incoming_clean.ai.auto_continue_until_done;
         current_settings.ai.openrouter.model = incoming_clean.ai.openrouter.model;
         current_settings.ai.gemini.model = incoming_clean.ai.gemini.model;
 
@@ -768,8 +769,9 @@ mod tests {
         assert!(!loaded.ai.default_read_only_mode);
         assert!(!loaded.ai.openrouter_auto_free);
         assert!(!loaded.ai.show_ai_command_cards);
+        assert!(loaded.ai.auto_continue_until_done);
 
-        // Also verify a JSON containing prompt/security fields but missing openrouterAutoFree & showAiCommandCards
+        // Also verify a JSON containing prompt/security fields but missing openrouterAutoFree, showAiCommandCards & autoContinueUntilDone
         let without_autofree_json = r#"{
           "fontSize": 14,
           "cursorStyle": "bar",
@@ -803,8 +805,9 @@ mod tests {
         assert!(loaded_v4.ai.default_read_only_mode);
         assert!(!loaded_v4.ai.openrouter_auto_free);
         assert!(!loaded_v4.ai.show_ai_command_cards);
+        assert!(loaded_v4.ai.auto_continue_until_done);
 
-        // Also verify snake_case alias compatibility for show_ai_command_cards
+        // Also verify snake_case alias compatibility for show_ai_command_cards and auto_continue_until_done
         let snake_alias_json = r#"{
           "fontSize": 14,
           "cursorStyle": "bar",
@@ -812,12 +815,29 @@ mod tests {
           "scrollback": 5000,
           "connectTimeoutSecs": 15,
           "ai": {
-            "show_ai_command_cards": true
+            "show_ai_command_cards": true,
+            "auto_continue_until_done": false
           }
         }"#;
         fs::write(dir.join(SETTINGS_FILE), snake_alias_json).unwrap();
         let loaded_snake = storage.get_settings().unwrap();
         assert!(loaded_snake.ai.show_ai_command_cards);
+        assert!(!loaded_snake.ai.auto_continue_until_done);
+
+        // Also verify explicit camelCase false roundtrip
+        let camel_false_json = r#"{
+          "fontSize": 14,
+          "cursorStyle": "bar",
+          "cursorBlink": true,
+          "scrollback": 5000,
+          "connectTimeoutSecs": 15,
+          "ai": {
+            "autoContinueUntilDone": false
+          }
+        }"#;
+        fs::write(dir.join(SETTINGS_FILE), camel_false_json).unwrap();
+        let loaded_camel = storage.get_settings().unwrap();
+        assert!(!loaded_camel.ai.auto_continue_until_done);
 
         // Also verify an even older settings.json with no "ai" object at all
         let ancient_json = r#"{
@@ -834,6 +854,7 @@ mod tests {
         assert!(!loaded_ancient.ai.default_read_only_mode);
         assert!(!loaded_ancient.ai.openrouter_auto_free);
         assert!(!loaded_ancient.ai.show_ai_command_cards);
+        assert!(loaded_ancient.ai.auto_continue_until_done);
 
         let _ = fs::remove_dir_all(dir);
     }

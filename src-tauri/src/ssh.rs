@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,13 +10,65 @@ use russh::keys::PublicKeyOrCertificate;
 use russh::{ChannelMsg, Disconnect};
 use russh_sftp::client::SftpSession;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::models::{PortKnockRule, SshConnectRequest, SshDataEvent, SshStatusEvent};
 use crate::network::{execute_port_knocking, format_knock_sequence};
 
 pub const EVENT_SSH_DATA: &str = "ssh-data";
 pub const EVENT_SSH_STATUS: &str = "ssh-status";
+
+/// Lightweight cooperative cancellation signal backed by an `Arc<AtomicBool>`
+/// and a `tokio::sync::watch` channel for immediate wakeup inside `tokio::select!`.
+#[derive(Clone)]
+pub struct CancelSignal {
+    cancelled: Arc<AtomicBool>,
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl Default for CancelSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            tx: Arc::new(tx),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            let _ = self.tx.send_replace(true);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow_and_update() || self.is_cancelled() {
+            return;
+        }
+        let _ = rx.wait_for(|v| *v).await;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshExecError {
+    Cancelled,
+    Timeout(u64),
+    Failed(String),
+}
 
 enum SessionCommand {
     Input(Vec<u8>),
@@ -245,21 +298,25 @@ impl SshManager {
 
     /// Executes a non-interactive diagnostic command on the already-authenticated SSH session,
     /// capturing stdout/stderr/exit code reliably while mirroring the command and live output
-    /// into the active session's xterm.js terminal.
+    /// into the active session's xterm.js terminal. Supports extended timeouts (up to 120s)
+    /// and immediate cooperative cancellation via `CancelSignal`.
     pub async fn exec_command(
         &self,
         app: &AppHandle,
         session_id: &str,
         command: &str,
         timeout_secs: u64,
-    ) -> Result<(Option<u32>, String), String> {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        cancel: Option<&CancelSignal>,
+    ) -> Result<(Option<u32>, String), SshExecError> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(SshExecError::Cancelled);
+        }
 
         let handle_slot = {
             let guard = self.sessions.lock().await;
             let entry = guard
                 .get(session_id)
-                .ok_or_else(|| "Sessao SSH nao encontrada ou desconectada.".to_string())?;
+                .ok_or_else(|| SshExecError::Failed("Sessao SSH nao encontrada ou desconectada.".to_string()))?;
             Arc::clone(&entry.handle)
         };
 
@@ -268,10 +325,10 @@ impl SshManager {
             guard
                 .as_ref()
                 .cloned()
-                .ok_or_else(|| "Sessao SSH ainda nao autenticada.".to_string())?
+                .ok_or_else(|| SshExecError::Failed("Sessao SSH ainda nao autenticada.".to_string()))?
         };
 
-        let timeout = Duration::from_secs(timeout_secs.clamp(5, 90));
+        let timeout = Duration::from_secs(timeout_secs.clamp(5, 120));
         let cmd_owned = command.replace("\r\n", "\n");
         let ended_with_newline = Arc::new(AtomicBool::new(true));
 
@@ -281,17 +338,41 @@ impl SshManager {
         let app_for_stream = app.clone();
         let sid_for_stream = session_id.to_string();
         let nl_flag = Arc::clone(&ended_with_newline);
+        let cancel_clone = cancel.cloned();
 
         let run_result = tokio::time::timeout(timeout, async move {
-            let mut channel = ssh_handle
-                .channel_open_session()
-                .await
-                .map_err(|e| format!("Falha ao abrir canal exec na sessao SSH: {}", e))?;
+            let mut channel = if let Some(ref sig) = cancel_clone {
+                tokio::select! {
+                    biased;
+                    _ = sig.wait_cancelled() => return Err(SshExecError::Cancelled),
+                    res = ssh_handle.channel_open_session() => {
+                        res.map_err(|e| SshExecError::Failed(format!("Falha ao abrir canal exec na sessao SSH: {}", e)))?
+                    }
+                }
+            } else {
+                ssh_handle
+                    .channel_open_session()
+                    .await
+                    .map_err(|e| SshExecError::Failed(format!("Falha ao abrir canal exec na sessao SSH: {}", e)))?
+            };
 
-            channel
-                .exec(true, cmd_owned.as_bytes())
-                .await
-                .map_err(|e| format!("Falha ao executar comando via SSH exec: {}", e))?;
+            if let Some(ref sig) = cancel_clone {
+                tokio::select! {
+                    biased;
+                    _ = sig.wait_cancelled() => {
+                        let _ = channel.close().await;
+                        return Err(SshExecError::Cancelled);
+                    }
+                    res = channel.exec(true, cmd_owned.as_bytes()) => {
+                        res.map_err(|e| SshExecError::Failed(format!("Falha ao executar comando via SSH exec: {}", e)))?;
+                    }
+                }
+            } else {
+                channel
+                    .exec(true, cmd_owned.as_bytes())
+                    .await
+                    .map_err(|e| SshExecError::Failed(format!("Falha ao executar comando via SSH exec: {}", e)))?;
+            }
 
             const MAX_OUTPUT_BYTES: usize = 32 * 1024;
             let mut output: Vec<u8> = Vec::new();
@@ -300,7 +381,24 @@ impl SshManager {
             let mut stdout_normalizer = TerminalCrlfNormalizer::default();
             let mut stderr_normalizer = TerminalCrlfNormalizer::default();
 
-            while let Some(msg) = channel.wait().await {
+            loop {
+                let next_msg = if let Some(ref sig) = cancel_clone {
+                    tokio::select! {
+                        biased;
+                        _ = sig.wait_cancelled() => {
+                            let _ = channel.close().await;
+                            return Err(SshExecError::Cancelled);
+                        }
+                        msg = channel.wait() => msg,
+                    }
+                } else {
+                    channel.wait().await
+                };
+
+                let Some(msg) = next_msg else {
+                    break;
+                };
+
                 match msg {
                     ChannelMsg::Data { data } => {
                         let slice = data.as_ref();
@@ -336,7 +434,7 @@ impl SshManager {
             if truncated {
                 text.push_str("\n...[saida truncada em 32 KB]");
             }
-            Ok::<(Option<u32>, String), String>((exit_code, text))
+            Ok::<(Option<u32>, String), SshExecError>((exit_code, text))
         })
         .await;
 
@@ -347,19 +445,34 @@ impl SshManager {
                 emit_raw_bytes(app, session_id, footer.as_bytes());
                 Ok((exit_code, text))
             }
-            Ok(Err(err)) => {
+            Ok(Err(SshExecError::Cancelled)) => {
+                let cancel_line = format_ai_command_cancelled(ended_nl);
+                emit_raw_bytes(app, session_id, cancel_line.as_bytes());
+                Err(SshExecError::Cancelled)
+            }
+            Ok(Err(SshExecError::Failed(err))) => {
                 let err_line = format_ai_command_error(&err, ended_nl);
                 emit_raw_bytes(app, session_id, err_line.as_bytes());
-                Err(err)
+                Err(SshExecError::Failed(err))
             }
-            Err(_) => {
+            Ok(Err(SshExecError::Timeout(secs))) => {
                 let err = format!(
-                    "Tempo limite de {}s excedido ao executar comando.",
-                    timeout.as_secs()
+                    "Tempo limite de {}s excedido ao executar o comando SSH.",
+                    secs
                 );
                 let err_line = format_ai_command_error(&err, ended_nl);
                 emit_raw_bytes(app, session_id, err_line.as_bytes());
-                Err(err)
+                Err(SshExecError::Timeout(secs))
+            }
+            Err(_) => {
+                let secs = timeout.as_secs();
+                let err = format!(
+                    "Tempo limite de {}s excedido ao executar o comando SSH.",
+                    secs
+                );
+                let err_line = format_ai_command_error(&err, ended_nl);
+                emit_raw_bytes(app, session_id, err_line.as_bytes());
+                Err(SshExecError::Timeout(secs))
             }
         }
     }
@@ -447,6 +560,14 @@ fn format_ai_command_error(err: &str, ended_with_newline: bool) -> String {
     format!(
         "{}\x1b[38;2;248;113;113m[IA] ✗ Erro: {}\x1b[0m\r\n",
         prefix, err
+    )
+}
+
+fn format_ai_command_cancelled(ended_with_newline: bool) -> String {
+    let prefix = if ended_with_newline { "" } else { "\r\n" };
+    format!(
+        "{}\x1b[38;2;245;158;11m[IA] ■ Execucao interrompida pelo usuario\x1b[0m\r\n",
+        prefix
     )
 }
 
@@ -860,5 +981,36 @@ mod tests {
         let err_msg = format_ai_command_error("timeout", false);
         assert!(err_msg.starts_with("\r\n"));
         assert!(err_msg.contains("timeout"));
+
+        let cancel_msg = format_ai_command_cancelled(false);
+        assert!(cancel_msg.starts_with("\r\n"));
+        assert!(cancel_msg.contains("interrompida"));
+    }
+
+    #[tokio::test]
+    async fn cancel_signal_wakes_waiters_immediately() {
+        let sig = CancelSignal::new();
+        assert!(!sig.is_cancelled());
+
+        let sig_clone = sig.clone();
+        let waiter = tokio::spawn(async move {
+            sig_clone.wait_cancelled().await;
+            true
+        });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        sig.cancel();
+        assert!(sig.is_cancelled());
+
+        let woken = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter should wake promptly")
+            .expect("task should join cleanly");
+        assert!(woken);
+
+        // Waiting on an already-cancelled signal resolves immediately
+        tokio::time::timeout(Duration::from_millis(100), sig.wait_cancelled())
+            .await
+            .expect("already cancelled signal should return immediately");
     }
 }

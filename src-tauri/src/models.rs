@@ -18,6 +18,7 @@ pub const DEFAULT_AI_SYSTEM_PROMPT: &str = "Voce e o assistente tecnico especial
 Diretrizes operacionais:\n\
 - Responda sempre em portugues do Brasil, de forma clara, objetiva e concisa.\n\
 - Sempre leia e analise cuidadosamente a saida completa de cada comando antes de decidir o proximo passo.\n\
+- Priorize sempre os comandos/CLI nativos do servico instalado (ex: `pritunl`, `systemctl`, `docker`, `ufw`, `wg`) antes de consultar ou alterar bancos de dados ou arquivos internos manualmente.\n\
 - Explique o diagnostico encontrado de maneira direta, indicando causa raiz e evidencias observadas.\n\
 - Priorize comandos de leitura/inspecao e sugira solucoes seguras, reversiveis e compativeis com a sintaxe exata do equipamento conectado.\n\
 - Nunca execute acoes destrutivas ou de alto impacto sem necessidade clara e aprovacao explicita do operador.";
@@ -213,6 +214,8 @@ pub struct AiSettings {
     pub openrouter_auto_free: bool,
     #[serde(default, alias = "show_ai_command_cards")]
     pub show_ai_command_cards: bool,
+    #[serde(default = "default_true", alias = "auto_continue_until_done")]
+    pub auto_continue_until_done: bool,
 }
 
 impl Default for AiSettings {
@@ -229,6 +232,7 @@ impl Default for AiSettings {
             default_read_only_mode: default_read_only_mode(),
             openrouter_auto_free: default_openrouter_auto_free(),
             show_ai_command_cards: false,
+            auto_continue_until_done: true,
         }
     }
 }
@@ -459,6 +463,9 @@ pub struct AiChatEvent {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub active_key_index: Option<usize>,
+    pub step: Option<usize>,
+    pub max_steps: Option<usize>,
+    pub pause_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

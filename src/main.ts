@@ -70,6 +70,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     defaultReadOnlyMode: false,
     openrouterAutoFree: false,
     showAiCommandCards: false,
+    autoContinueUntilDone: true,
   },
 };
 

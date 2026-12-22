@@ -119,6 +119,7 @@ export interface AiSettings {
   defaultReadOnlyMode: boolean;
   openrouterAutoFree: boolean;
   showAiCommandCards: boolean;
+  autoContinueUntilDone: boolean;
 }
 
 export interface ProviderModelInfo {
@@ -250,11 +251,14 @@ export interface AiChatRequest {
 
 export type AiChatEventKind =
   | "notice"
+  | "progress"
   | "tool_start"
   | "tool_result"
   | "tool_blocked"
   | "approval_required"
   | "assistant_message"
+  | "paused"
+  | "cancelled"
   | "error"
   | "done";
 
@@ -272,6 +276,9 @@ export interface AiChatEvent {
   provider?: AiProviderId | null;
   model?: string | null;
   activeKeyIndex?: number | null;
+  step?: number | null;
+  maxSteps?: number | null;
+  pauseReason?: string | null;
 }
 
 export interface BackupPreview {

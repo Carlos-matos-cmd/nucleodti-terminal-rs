@@ -1,4 +1,4 @@
-import { aiChatSend, aiResolveApproval } from "../api";
+import { aiChatCancel, aiChatSend, aiResolveApproval } from "../api";
 import { icons } from "../icons";
 import type { AiChatEvent, AiHistoryMessage, AiProviderId, AiSettings, Host } from "../types";
 import { escapeHtml, notifyModalClosed, showToast } from "./modal";
@@ -6,8 +6,16 @@ import { escapeHtml, notifyModalClosed, showToast } from "./modal";
 type ChatFeedItem =
   | { kind: "user"; content: string }
   | { kind: "assistant"; content: string; meta?: string }
-  | { kind: "notice"; content: string }
+  | { kind: "notice"; content: string; muted?: boolean }
   | { kind: "error"; content: string }
+  | {
+      kind: "paused";
+      id: string;
+      content: string;
+      pauseReason?: string | null;
+      command?: string | null;
+      resumed?: boolean;
+    }
   | {
       kind: "tool";
       id: string;
@@ -23,14 +31,30 @@ interface SessionChatState {
   items: ChatFeedItem[];
   history: AiHistoryMessage[];
   busy: boolean;
+  cancelling: boolean;
   activeRequestId: string | null;
   activeCommandCount: number;
   runningCommand: boolean;
   awaitingApproval: boolean;
+  startedAtMs: number | null;
+  currentStep: number;
+  maxSteps: number | null;
+  currentAction: string;
   readOnly: boolean;
   userToggledReadOnly: boolean;
   lastUsedProvider: AiProviderId | null;
   lastUsedModel: string | null;
+}
+
+function formatElapsedTime(startedAtMs: number | null): string {
+  if (!startedAtMs) return "0s";
+  const totalSecs = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
+  if (totalSecs < 60) {
+    return `${totalSecs}s`;
+  }
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${mins}m ${secs < 10 ? `0${secs}` : secs}s`;
 }
 
 export interface AiChatPanelCallbacks {
@@ -196,6 +220,7 @@ export class AiChatPanel {
   private currentHost: Host | null = null;
   private currentAddr = "";
   private visible = false;
+  private progressTimer: number | null = null;
 
   private headerSubtitleEl!: HTMLElement;
   private osBadgeEl!: HTMLElement;
@@ -227,6 +252,35 @@ export class AiChatPanel {
       if (state) return state.readOnly;
     }
     return Boolean(this.aiSettings.defaultReadOnlyMode);
+  }
+
+  private syncProgressTimer(): void {
+    let anyBusy = false;
+    for (const s of this.states.values()) {
+      if (s.busy) {
+        anyBusy = true;
+        break;
+      }
+    }
+
+    if (anyBusy && this.progressTimer === null) {
+      this.progressTimer = window.setInterval(() => {
+        this.updateLiveProgressText();
+      }, 1000);
+    } else if (!anyBusy && this.progressTimer !== null) {
+      window.clearInterval(this.progressTimer);
+      this.progressTimer = null;
+    }
+  }
+
+  private updateLiveProgressText(): void {
+    if (!this.visible || !this.currentSessionId) return;
+    const state = this.states.get(this.currentSessionId);
+    if (!state?.busy) return;
+    const labelEl = this.messagesEl.querySelector<HTMLElement>(".chat-typing__text");
+    if (labelEl) {
+      labelEl.textContent = this.getProgressLabel(state);
+    }
   }
 
   private autoResizeComposer(): void {
@@ -332,6 +386,11 @@ export class AiChatPanel {
       state.activeCommandCount = 0;
       state.runningCommand = false;
       state.awaitingApproval = false;
+      state.startedAtMs = null;
+      state.currentStep = 1;
+      state.maxSteps = null;
+      state.currentAction = "";
+      state.cancelling = false;
       state.readOnly = Boolean(this.aiSettings.defaultReadOnlyMode);
       state.userToggledReadOnly = false;
       state.lastUsedProvider = null;
@@ -358,6 +417,14 @@ export class AiChatPanel {
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
         void this.submitMessage();
+      }
+    });
+
+    this.sendBtn.addEventListener("click", (event) => {
+      const state = this.currentSessionId ? this.states.get(this.currentSessionId) : null;
+      if (state?.busy) {
+        event.preventDefault();
+        void this.cancelActiveRequest();
       }
     });
 
@@ -390,6 +457,18 @@ export class AiChatPanel {
       const runBtn = target.closest<HTMLButtonElement>("[data-run-terminal]");
       if (runBtn && runBtn.dataset.runTerminal !== undefined) {
         this.callbacks.onRunInTerminal(runBtn.dataset.runTerminal);
+        return;
+      }
+
+      const continueBtn = target.closest<HTMLButtonElement>("[data-continue-diagnosis]");
+      if (continueBtn?.dataset.continueDiagnosis && this.currentSessionId) {
+        const state = this.states.get(this.currentSessionId);
+        const pauseId = continueBtn.dataset.continueDiagnosis;
+        const pauseItem = state?.items.find((it) => it.kind === "paused" && it.id === pauseId);
+        if (pauseItem && pauseItem.kind === "paused" && !pauseItem.resumed && !state?.busy) {
+          pauseItem.resumed = true;
+          void this.continueDiagnosis(pauseItem.pauseReason ?? null, pauseItem.command ?? null);
+        }
         return;
       }
 
@@ -446,11 +525,17 @@ export class AiChatPanel {
     this.ensureState(sessionId);
     this.syncHeader();
     this.renderMessages();
+    this.syncProgressTimer();
     requestAnimationFrame(() => this.autoResizeComposer());
   }
 
   public removeSession(sessionId: string): void {
+    const state = this.states.get(sessionId);
+    if (state?.busy) {
+      void aiChatCancel(sessionId, state.activeRequestId).catch(() => {});
+    }
     this.states.delete(sessionId);
+    this.syncProgressTimer();
   }
 
   private ensureState(sessionId: string): SessionChatState {
@@ -460,10 +545,15 @@ export class AiChatPanel {
         items: [],
         history: [],
         busy: false,
+        cancelling: false,
         activeRequestId: null,
         activeCommandCount: 0,
         runningCommand: false,
         awaitingApproval: false,
+        startedAtMs: null,
+        currentStep: 1,
+        maxSteps: null,
+        currentAction: "",
         readOnly: Boolean(this.aiSettings.defaultReadOnlyMode),
         userToggledReadOnly: false,
         lastUsedProvider: null,
@@ -530,8 +620,112 @@ export class AiChatPanel {
     this.readOnlyInput.checked = this.getCurrentReadOnly();
 
     const isBusy = Boolean(state?.busy);
-    this.sendBtn.disabled = isBusy;
+    const isCancelling = Boolean(state?.cancelling);
     this.composerInput.disabled = isBusy;
+
+    if (isBusy) {
+      this.sendBtn.type = "button";
+      this.sendBtn.className = "btn btn--danger ai-stop-btn";
+      this.sendBtn.disabled = isCancelling;
+      this.sendBtn.title = "Interromper execucao da IA";
+      this.sendBtn.innerHTML = `<span class="btn__icon">${icons.stop}</span><span>${isCancelling ? "Parando..." : "Parar"}</span>`;
+    } else {
+      this.sendBtn.type = "submit";
+      this.sendBtn.className = "btn btn--primary ai-send-btn";
+      this.sendBtn.disabled = false;
+      this.sendBtn.title = "Enviar mensagem";
+      this.sendBtn.innerHTML = `<span class="btn__icon">${icons.send}</span>`;
+    }
+  }
+
+  private async cancelActiveRequest(): Promise<void> {
+    if (!this.currentSessionId) return;
+    const state = this.states.get(this.currentSessionId);
+    if (!state || !state.busy || state.cancelling) return;
+
+    const sessionId = this.currentSessionId;
+    const reqId = state.activeRequestId;
+    state.cancelling = true;
+    state.currentAction = "Interrompendo execucao...";
+    this.syncHeader();
+    this.updateLiveProgressText();
+
+    try {
+      const cancelled = await aiChatCancel(sessionId, reqId);
+      if (!cancelled && state.activeRequestId === reqId && state.busy) {
+        this.finishSessionBusy(state);
+        state.items.push({
+          kind: "notice",
+          content: "Execucao interrompida pelo usuario",
+          muted: true,
+        });
+        this.syncHeader();
+        this.renderMessages(true);
+        this.syncProgressTimer();
+      }
+    } catch {
+      if (state.activeRequestId === reqId && state.busy) {
+        state.cancelling = false;
+        this.syncHeader();
+      }
+    }
+  }
+
+  private finishSessionBusy(state: SessionChatState): void {
+    state.busy = false;
+    state.cancelling = false;
+    state.activeRequestId = null;
+    state.activeCommandCount = 0;
+    state.runningCommand = false;
+    state.awaitingApproval = false;
+    state.startedAtMs = null;
+    state.currentAction = "";
+  }
+
+  private async startChatRequest(
+    sessionId: string,
+    host: Host,
+    address: string,
+    state: SessionChatState,
+  ): Promise<void> {
+    state.busy = true;
+    state.cancelling = false;
+    state.activeCommandCount = 0;
+    state.runningCommand = false;
+    state.awaitingApproval = false;
+    state.startedAtMs = Date.now();
+    state.currentStep = 1;
+    state.maxSteps = null;
+    state.currentAction = state.readOnly ? "Elaborando resposta..." : "Analisando solicitacao...";
+    const requestId = generateId("ai");
+    state.activeRequestId = requestId;
+
+    this.syncHeader();
+    this.renderMessages(true);
+    this.syncProgressTimer();
+
+    try {
+      await aiChatSend({
+        requestId,
+        sessionId,
+        hostName: host.name,
+        osType: host.os || "Auto / Generico",
+        username: host.username,
+        address,
+        port: host.port,
+        group: host.group || "Geral",
+        tags: [...(host.tags || [])],
+        readOnly: state.readOnly,
+        messages: [...state.history],
+      });
+    } catch {
+      if (state.activeRequestId === requestId) {
+        this.finishSessionBusy(state);
+        this.syncHeader();
+        this.renderMessages(true);
+        this.syncProgressTimer();
+      }
+    }
   }
 
   private async submitMessage(): Promise<void> {
@@ -552,50 +746,69 @@ export class AiChatPanel {
     this.autoResizeComposer();
     state.items.push({ kind: "user", content: text });
     state.history.push({ role: "user", content: text });
-    state.busy = true;
-    state.activeCommandCount = 0;
-    state.runningCommand = false;
-    state.awaitingApproval = false;
-    const requestId = generateId("ai");
-    state.activeRequestId = requestId;
-
-    this.syncHeader();
-    this.renderMessages(true);
 
     const sessionId = this.currentSessionId;
     const host = this.currentHost;
     const address = this.currentAddr || host.addresses[0] || "";
+    await this.startChatRequest(sessionId, host, address, state);
+  }
 
-    try {
-      await aiChatSend({
-        requestId,
-        sessionId,
-        hostName: host.name,
-        osType: host.os || "Auto / Generico",
-        username: host.username,
-        address,
-        port: host.port,
-        group: host.group || "Geral",
-        tags: [...(host.tags || [])],
-        readOnly: state.readOnly,
-        messages: [...state.history],
-      });
-    } catch {
-      if (state.activeRequestId === requestId) {
-        state.busy = false;
-        state.activeRequestId = null;
-        state.activeCommandCount = 0;
-        state.runningCommand = false;
-        state.awaitingApproval = false;
-        this.syncHeader();
-        this.renderMessages(true);
-      }
+  private async continueDiagnosis(
+    pauseReason: string | null,
+    repeatedCommand: string | null,
+  ): Promise<void> {
+    if (!this.currentSessionId || !this.currentHost) return;
+    const state = this.ensureState(this.currentSessionId);
+    if (state.busy) return;
+
+    if (!this.hasAnyConfiguredKey()) {
+      showToast("Cadastre ao menos uma chave de API em Configuracoes > IA.", "info");
+      this.callbacks.onOpenAiConfig();
+      return;
     }
+
+    const continuationPrompt =
+      pauseReason === "repeat_loop" && repeatedCommand
+        ? `Continue o diagnostico a partir do resumo anterior. Evite repetir o comando \`${repeatedCommand}\` que falhou consecutivamente e utilize uma abordagem alternativa para concluir.`
+        : "Continue o diagnostico exatamente de onde parou, com base no resumo anterior, sem repetir verificacoes ja concluidas.";
+
+    state.items.push({
+      kind: "notice",
+      content: "Continuando diagnostico de onde parou...",
+      muted: true,
+    });
+    state.history.push({ role: "user", content: continuationPrompt });
+
+    const sessionId = this.currentSessionId;
+    const host = this.currentHost;
+    const address = this.currentAddr || host.addresses[0] || "";
+    await this.startChatRequest(sessionId, host, address, state);
   }
 
   public handleAiEvent(event: AiChatEvent): void {
     const state = this.states.get(event.sessionId);
     if (!state) return;
+
+    if (event.kind === "progress") {
+      if (typeof event.step === "number" && event.step > 0) {
+        state.currentStep = event.step;
+      }
+      if (typeof event.maxSteps === "number" && event.maxSteps > 0) {
+        state.maxSteps = event.maxSteps;
+      }
+      if (event.message) {
+        state.currentAction = event.message;
+      }
+      if (this.currentSessionId === event.sessionId) {
+        const labelEl = this.messagesEl.querySelector<HTMLElement>(".chat-typing__text");
+        if (labelEl) {
+          labelEl.textContent = this.getProgressLabel(state);
+        } else {
+          this.renderMessages(true);
+        }
+      }
+      return;
+    }
 
     if (event.kind === "notice" && event.message) {
       state.items.push({ kind: "notice", content: event.message });
@@ -604,6 +817,10 @@ export class AiChatPanel {
       state.activeCommandCount += 1;
       state.runningCommand = true;
       state.awaitingApproval = false;
+      if (typeof event.step === "number" && event.step > 0) {
+        state.currentStep = event.step;
+      }
+      state.currentAction = "Executando comando no servidor...";
       state.items.push({
         kind: "tool",
         id: generateId("tool"),
@@ -614,6 +831,7 @@ export class AiChatPanel {
       });
     } else if (event.kind === "tool_result" && event.command) {
       state.runningCommand = false;
+      state.currentAction = "Analisando saida do comando...";
       const runningTool = [...state.items]
         .reverse()
         .find((it) => it.kind === "tool" && it.command === event.command && it.status === "running");
@@ -649,6 +867,7 @@ export class AiChatPanel {
       const approvalId = event.approvalId;
       const targetSessionId = event.sessionId;
       state.awaitingApproval = true;
+      state.currentAction = "Aguardando autorizacao de comando critico...";
       const hostName =
         this.currentSessionId === event.sessionId && this.currentHost
           ? this.currentHost.name
@@ -683,19 +902,30 @@ export class AiChatPanel {
       }
       state.items.push({ kind: "assistant", content: event.message, meta });
       state.history.push({ role: "assistant", content: event.message });
+    } else if (event.kind === "paused") {
+      state.items.push({
+        kind: "paused",
+        id: generateId("pause"),
+        content: event.message || "Diagnostico pausado antes da conclusao.",
+        pauseReason: event.pauseReason ?? null,
+        command: event.command ?? null,
+        resumed: false,
+      });
+    } else if (event.kind === "cancelled") {
+      this.finishSessionBusy(state);
+      state.items.push({
+        kind: "notice",
+        content: event.message || "Execucao interrompida pelo usuario",
+        muted: true,
+      });
+      this.syncProgressTimer();
     } else if (event.kind === "error" && event.message) {
       state.items.push({ kind: "error", content: event.message });
-      state.busy = false;
-      state.activeRequestId = null;
-      state.activeCommandCount = 0;
-      state.runningCommand = false;
-      state.awaitingApproval = false;
+      this.finishSessionBusy(state);
+      this.syncProgressTimer();
     } else if (event.kind === "done") {
-      state.busy = false;
-      state.activeRequestId = null;
-      state.activeCommandCount = 0;
-      state.runningCommand = false;
-      state.awaitingApproval = false;
+      this.finishSessionBusy(state);
+      this.syncProgressTimer();
     }
 
     if (this.currentSessionId === event.sessionId) {
@@ -705,18 +935,23 @@ export class AiChatPanel {
   }
 
   private getProgressLabel(state: SessionChatState): string {
+    const step = Math.max(1, state.currentStep || 1);
+    const elapsed = formatElapsedTime(state.startedAtMs);
+
+    if (state.cancelling) {
+      return `Passo ${step} • Interrompendo execucao... (${elapsed})`;
+    }
     if (state.awaitingApproval) {
-      return "Aguardando autorizacao de comando critico...";
+      return `Passo ${step} • Aguardando autorizacao de comando critico... (${elapsed})`;
     }
-    if (state.activeCommandCount > 0) {
-      const count = state.activeCommandCount;
-      const unit = count === 1 ? "comando" : "comandos";
-      if (state.runningCommand) {
-        return `Executando diagnostico (${count} ${unit})...`;
-      }
-      return `Analisando resultado (${count} ${unit})...`;
+    if (state.currentAction) {
+      return `Passo ${step} • ${state.currentAction} (${elapsed})`;
     }
-    return state.readOnly ? "Elaborando resposta..." : "Analisando servidor...";
+    if (state.runningCommand) {
+      return `Passo ${step} • Executando comando no servidor... (${elapsed})`;
+    }
+    const fallbackAction = state.readOnly ? "Elaborando resposta..." : "Analisando servidor...";
+    return `Passo ${step} • ${fallbackAction} (${elapsed})`;
   }
 
   private renderMessages(scrollToBottom = false): void {
@@ -771,10 +1006,28 @@ export class AiChatPanel {
           `;
         }
         if (item.kind === "notice") {
-          return `<div class="chat-notice">${escapeHtml(item.content)}</div>`;
+          return `<div class="chat-notice ${item.muted ? "chat-notice--muted" : ""}">${escapeHtml(item.content)}</div>`;
         }
         if (item.kind === "error") {
           return `<div class="chat-error">${escapeHtml(item.content)}</div>`;
+        }
+        if (item.kind === "paused") {
+          const disabledAttr = item.resumed || state.busy ? "disabled" : "";
+          const btnLabel = item.resumed ? "Diagnostico retomado" : "Continuar diagnostico";
+          return `
+            <div class="chat-pause-banner ${item.resumed ? "is-resumed" : ""}">
+              <span class="chat-pause-banner__text">${escapeHtml(item.content)}</span>
+              <button
+                type="button"
+                class="btn btn--xs btn--primary chat-pause-banner__btn"
+                data-continue-diagnosis="${escapeHtml(item.id)}"
+                ${disabledAttr}
+              >
+                <span class="btn__icon">${icons.play}</span>
+                <span>${btnLabel}</span>
+              </button>
+            </div>
+          `;
         }
 
         // Command execution cards are hidden by default (live output runs in xterm.js);
